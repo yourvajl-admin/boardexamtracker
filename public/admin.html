@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#101b2c">
   <title>Admin | BoardExamTracker</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/admin.css?v=20261126-1">
-  <script src="/admin.js?v=20261126-1" defer></script>
+  <link rel="stylesheet" href="/admin.css?v=20261203-2">
+  <script src="/admin.js?v=20261203-2" defer></script>
 </head>
 <body>
   <main class="admin-shell">
@@ -184,7 +184,7 @@
               <button type="button" class="admin-tile-close" data-tile-close aria-label="Close">×</button>
               <div class="admin-tile-panel-head"><span class="eyebrow">EMAIL ALERTS</span><h2 class="admin-tile-panel-title">Subscribers list</h2></div>
               <div class="admin-tile-content">
-                <p>Search the alert list, resend the latest result to a confirmed subscriber, or manually unsubscribe someone who asks.</p>
+                <p>Paid status is marked automatically after verified payment. Only confirmed accounts with an active paid subscription receive email alerts. You can resend an alert or manually unsubscribe someone who asks.</p>
                 <div class="subscriber-toolbar"><div class="subscriber-search-control"><label for="subscriber-search">Search subscriber emails</label><input id="subscriber-search" type="search" placeholder="Search by email address…" autocomplete="off"></div><div class="subscriber-list-controls"><label for="subscriber-sort">Sort by</label><select id="subscriber-sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option></select></div><span id="subscriber-count" class="subscriber-count" aria-live="polite"></span></div>
                 <div class="table-scroll"><table><thead><tr><th scope="col">Email address</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Subscriber actions</span></th></tr></thead><tbody id="subscriber-rows"></tbody></table><p id="subscriber-empty" class="empty-list" hidden>No subscriber emails match this search.</p></div>
                 <nav id="subscriber-pagination" class="subscriber-pagination" aria-label="Subscriber list pages" hidden></nav>

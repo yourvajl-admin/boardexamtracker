@@ -33,8 +33,8 @@ const {
   expireSubscriptions,
 } = require('./subscriptions');
 const { config: subscriberAuthConfig, hashPassword, verifyPassword, createSession: createSubscriberSession, readSession: readSubscriberSession, setSessionCookie: setSubscriberSessionCookie, clearSessionCookie: clearSubscriberSessionCookie } = require('./subscriber-auth');
-const { config: paymongoConfig, createQrPhPayment, retrievePaymentIntent, verifyWebhook, extractPaymentIntentId } = require('./paymongo');
-const { PRICE_CENTAVOS, CURRENCY, attachPaymentIntent, applyVerifiedPayment, createPendingTransaction, findOpenPendingTransaction, getAdminSubscriptionOverview, getSubscriberDashboard, getTransactionByPaymentIntent, grantSubscription, recordWebhookEvent, updateTransactionStatus, webhookAlreadyHandled, acquirePaymentLock, releasePaymentLock, setSubscriptionExpiration } = require('./subscriber-billing');
+const { config: paymongoConfig, createQrPhPayment, retrievePaymentIntent, cancelPaymentIntent, verifyWebhook, extractPaymentIntentId } = require('./paymongo');
+const { PRICE_CENTAVOS, CURRENCY, attachPaymentIntent, applyVerifiedPayment, createPendingTransaction, findOpenPendingTransaction, getAdminSubscriptionOverview, getSubscriberDashboard, getTransaction, getTransactionByPaymentIntent, recordWebhookEvent, toSafeTransaction, updateTransactionStatus, webhookAlreadyHandled, acquirePaymentLock, releasePaymentLock } = require('./subscriber-billing');
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -639,8 +639,8 @@ function confirmationMessage(token) {
   const confirmationUrl = `${publicBaseUrl()}/api/email/confirm?token=${encodeURIComponent(token)}`;
   return {
     subject: 'Verify your BoardExamTracker account email',
-    html: `<p>Verify your email before receiving BoardExamTracker email alerts.</p><p><a href="${escapeEmailHtml(confirmationUrl)}">Verify email address</a></p>`,
-    text: `Verify your BoardExamTracker email address: ${confirmationUrl}`,
+    html: `<p>Verify your email address to continue.</p><p>After confirming, sign in to your account, subscribe for PHP 20 per 30 days, and complete payment. Email alerts are sent only while your paid subscription is active.</p><p><a href="${escapeEmailHtml(confirmationUrl)}">Verify email address</a></p>`,
+    text: `Verify your BoardExamTracker email address: ${confirmationUrl}\n\nAfter confirming, sign in to your account, subscribe for PHP 20 per 30 days, and complete payment. Email alerts are sent only while your paid subscription is active.`,
   };
 }
 
@@ -773,6 +773,44 @@ app.post('/api/subscription/qrph', requireSubscriber, async (req, res) => {
     return res.status(502).json({ error: 'Could not create your QR Ph payment. Please try again.' });
   }
 });
+app.post('/api/subscription/transactions/:transactionId/cancel', requireSubscriber, async (req, res) => {
+  const transactionId = String(req.params.transactionId || '');
+  if (!/^[\da-f-]{36}$/i.test(transactionId)) return res.status(400).json({ error: 'Invalid payment transaction.' });
+  let paymentLock;
+  try {
+    let transaction = await getTransaction(transactionId);
+    if (!transaction || transaction.subscriberId !== req.subscriber.id) return res.status(404).json({ error: 'Payment transaction not found.' });
+    if (transaction.status !== 'pending' || !transaction.paymongoPaymentIntentId) {
+      return res.status(409).json({ error: 'This payment is no longer pending and cannot be cancelled.' });
+    }
+
+    paymentLock = await acquirePaymentLock(transaction.paymongoPaymentIntentId);
+    if (!paymentLock) return res.status(409).json({ error: 'Payment is being processed. Refresh your account in a moment.' });
+
+    transaction = await getTransaction(transactionId);
+    if (!transaction || transaction.subscriberId !== req.subscriber.id) return res.status(404).json({ error: 'Payment transaction not found.' });
+    if (transaction.status !== 'pending' || !transaction.paymongoPaymentIntentId) {
+      return res.status(409).json({ error: 'This payment is no longer pending and cannot be cancelled.' });
+    }
+
+    const intent = await cancelPaymentIntent(transaction.paymongoPaymentIntentId);
+    const intentStatus = intent?.data?.attributes?.status || intent?.attributes?.status;
+    if (intentStatus === 'succeeded') {
+      return res.status(409).json({ error: 'PayMongo reports this payment succeeded. Refresh your account while payment confirmation is processed.' });
+    }
+    if (!['cancelled', 'canceled'].includes(intentStatus)) {
+      return res.status(409).json({ error: 'PayMongo did not confirm cancellation. Keep this payment open and refresh its status.' });
+    }
+
+    const cancelled = await updateTransactionStatus(transaction.paymongoPaymentIntentId, 'cancelled');
+    return res.json({ transaction: toSafeTransaction(cancelled) });
+  } catch (error) {
+    console.error('Could not cancel QR Ph payment:', error.message);
+    return res.status(502).json({ error: 'Could not cancel this payment with PayMongo. Refresh the payment status and try again.' });
+  } finally {
+    await releasePaymentLock(paymentLock).catch(() => {});
+  }
+});
 app.get('/api/admin/session', (_req, res) => {
   const config = adminConfig();
   res.json({ configured: config.configured, authenticated: config.configured && isAuthenticated(_req) });
@@ -885,17 +923,6 @@ app.post('/api/admin/subscriptions/expire-check', requireAdmin, async (_req, res
   try { return res.json(await expireSubscriptions()); }
   catch (error) { console.error('Could not run subscription expiration check:', error.message); return res.status(503).json({ error: 'Subscription expiration check is unavailable.' }); }
 });
-app.post('/api/admin/subscribers/:email/grant-subscription', requireAdmin, async (req, res) => {
-  const email = String(req.params.email || '').trim().toLowerCase();
-  const days = Number(req.body?.days || 30);
-  if (!validEmail(email)) return res.status(400).json({ error: 'Invalid subscriber email.' });
-  try {
-    const subscriber = await findSubscriberByEmail(email);
-    if (!subscriber) return res.status(404).json({ error: 'Subscriber not found.' });
-    const result = await grantSubscription(subscriber, { days, reason: 'ADMIN-GRANTED' });
-    return res.json({ granted: true, transaction: result.transaction.id, expiresAt: result.subscriber.subscription.expiresAt });
-  } catch (error) { return res.status(400).json({ error: error.message || 'Could not grant access.' }); }
-});
 app.post('/api/admin/subscribers/:email/account-status', requireAdmin, async (req, res) => {
   const email = String(req.params.email || '').trim().toLowerCase();
   if (!validEmail(email) || typeof req.body?.active !== 'boolean') return res.status(400).json({ error: 'Invalid subscriber update.' });
@@ -906,16 +933,6 @@ app.post('/api/admin/subscribers/:email/account-status', requireAdmin, async (re
     await saveSubscriber(subscriber);
     return res.json({ subscriber: publicSubscriber(subscriber) });
   } catch { return res.status(503).json({ error: 'Could not update the subscriber.' }); }
-});
-app.post('/api/admin/subscribers/:email/subscription-expiration', requireAdmin, async (req, res) => {
-  const email = String(req.params.email || '').trim().toLowerCase();
-  if (!validEmail(email)) return res.status(400).json({ error: 'Invalid subscriber email.' });
-  try {
-    const subscriber = await findSubscriberByEmail(email);
-    if (!subscriber) return res.status(404).json({ error: 'Subscriber not found.' });
-    const updated = await setSubscriptionExpiration(subscriber, req.body?.expiresAt);
-    return res.json({ subscriber: publicSubscriber(updated), expiresAt: updated.subscription.expiresAt });
-  } catch (error) { return res.status(400).json({ error: error.message || 'Could not update the subscription.' }); }
 });
 app.get('/api/outfits', async (_req, res) => {
   try {
@@ -1595,8 +1612,9 @@ function emailActionPage(title, message, token, action, buttonText) {
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title} | BoardExamTracker</title><body style="margin:0;background:#f5f8fc;font:16px/1.6 Arial,sans-serif;color:#172b46"><main style="max-width:560px;margin:10vh auto;padding:32px;background:white;border:1px solid #e5ebf2;border-radius:16px"><p style="color:#2563a9;font-weight:bold">BoardExamTracker</p><h1>${title}</h1><p>${message}</p><form method="post" action="${action}"><input type="hidden" name="token" value="${token}"><button style="padding:12px 18px;border:0;border-radius:8px;background:#2563a9;color:white;font-weight:bold;cursor:pointer">${buttonText}</button></form></main></body></html>`;
 }
 
-function emailResultPage(res, title, message, success) {
-  res.status(success ? 200 : 400).type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title} | BoardExamTracker</title><body style="margin:0;background:#f5f8fc;font:16px/1.6 Arial,sans-serif;color:#172b46"><main style="max-width:560px;margin:10vh auto;padding:32px;background:white;border:1px solid #e5ebf2;border-radius:16px"><p style="color:#2563a9;font-weight:bold">BoardExamTracker</p><h1>${title}</h1><p>${message}</p><a href="/" style="color:#2563a9">Return to BoardExamTracker</a></main></body></html>`);
+function emailResultPage(res, title, message, success, action) {
+  const actionLink = action ? `<p><a href="${action.href}" style="display:inline-block;margin:12px 0;padding:12px 18px;border-radius:8px;background:#2563a9;color:white;text-decoration:none;font-weight:bold">${action.label}</a></p>` : '';
+  res.status(success ? 200 : 400).type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${title} | BoardExamTracker</title><body style="margin:0;background:#f5f8fc;font:16px/1.6 Arial,sans-serif;color:#172b46"><main style="max-width:560px;margin:10vh auto;padding:32px;background:white;border:1px solid #e5ebf2;border-radius:16px"><p style="color:#2563a9;font-weight:bold">BoardExamTracker</p><h1>${title}</h1><p>${message}</p>${actionLink}<a href="/" style="color:#2563a9">Return to BoardExamTracker</a></main></body></html>`);
 }
 
 const emailAttempts = new Map();
@@ -1830,17 +1848,17 @@ app.post('/api/notifications/subscribe', async (req, res) => {
       return res.status(503).json({ error: 'Email alerts require Upstash Redis REST credentials for subscriber storage.' });
     }
     const subscription = await addPendingSubscriber(email);
-    if (subscription.status === 'subscribed') return res.json({ message: 'This email is already subscribed to result alerts.' });
+    if (subscription.status === 'subscribed') return res.json({ message: 'This email is already verified. Subscribe and complete payment at /alerts to receive email alerts.' });
     if (subscription.status === 'pending') return res.json({ message: 'Check your inbox for the confirmation email.' });
     const confirmationUrl = `${publicBaseUrl()}/api/email/confirm?token=${encodeURIComponent(subscription.token)}`;
     await sendEmail({
       to: email,
       subject: 'Confirm your BoardExamTracker email alerts',
-      html: `<div style="font-family:Arial,sans-serif;color:#172b46;line-height:1.6"><h1 style="font-size:22px">Confirm your email alerts</h1><p>Click below to confirm you want to receive email when new PRC exam result announcements are found.</p><p><a href="${escapeEmailHtml(confirmationUrl)}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#2563a9;color:white;text-decoration:none;font-weight:bold">Confirm email alerts</a></p><p>If you did not request these alerts, you can ignore this email.</p></div>`,
-      text: `Confirm email alerts for BoardExamTracker by opening: ${confirmationUrl}\n\nIf you did not request these alerts, ignore this email.`,
+      html: `<div style="font-family:Arial,sans-serif;color:#172b46;line-height:1.6"><h1 style="font-size:22px">Confirm your email address</h1><p>After confirming, subscribe for PHP 20 per 30 days and complete payment to receive email alerts. Alerts are sent only while your paid subscription is active.</p><p><a href="${escapeEmailHtml(confirmationUrl)}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#2563a9;color:white;text-decoration:none;font-weight:bold">Confirm email address</a></p><p>If you did not request this, you can ignore this email.</p></div>`,
+      text: `Confirm your BoardExamTracker email address: ${confirmationUrl}\n\nAfter confirming, subscribe for PHP 20 per 30 days and complete payment to receive email alerts. Alerts are sent only while your paid subscription is active.\n\nIf you did not request this, ignore this email.`,
     });
     await markConfirmationSent(subscription.token);
-    return res.json({ message: 'Check your inbox for a confirmation email to activate alerts.' });
+    return res.json({ message: 'Check your inbox to verify your email. Then subscribe and pay to activate email alerts.' });
   } catch (error) {
     console.error('Could not process email alert signup:', error.message);
     return res.status(502).json({ error: 'We could not send the confirmation email. Please try again later.' });
@@ -1850,13 +1868,19 @@ app.post('/api/notifications/subscribe', async (req, res) => {
 app.get('/api/email/confirm', (req, res) => {
   const token = String(req.query.token || '');
   if (!/^[a-f0-9]{64}$/.test(token)) return emailResultPage(res, 'Invalid confirmation link', 'This email confirmation link is not valid.', false);
-  res.type('html').send(emailActionPage('Confirm email alerts', 'Confirm that you want to receive an email when new PRC exam results are found.', token, '/api/email/confirm', 'Confirm subscription'));
+  res.type('html').send(emailActionPage('Confirm your email address', 'After confirming, sign in, subscribe for PHP 20 per 30 days, and complete payment to receive email alerts. Alerts are sent only while your paid subscription is active.', token, '/api/email/confirm', 'Confirm email address'));
 });
 
 app.post('/api/email/confirm', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
   const token = String(req.body?.token || '');
   const confirmed = /^[a-f0-9]{64}$/.test(token) && await confirmSubscriber(token);
-  emailResultPage(res, confirmed ? 'Email alerts activated' : 'Confirmation link expired', confirmed ? 'You will receive an email when new PRC exam results are found. You can unsubscribe from any alert email.' : 'Request a new confirmation email from the signup form and try again.', confirmed);
+  emailResultPage(
+    res,
+    confirmed ? 'Email address confirmed' : 'Confirmation link expired',
+    confirmed ? 'Your email is verified. You may now sign in, subscribe for PHP 20 per 30 days, and pay to receive email alerts. Alerts are sent only while your paid subscription is active.' : 'Request a new confirmation email from the signup form and try again.',
+    confirmed,
+    confirmed ? { href: '/alerts', label: 'Sign in and subscribe' } : null,
+  );
 });
 
 app.get('/api/email/change-confirm', (req, res) => {

@@ -2,6 +2,7 @@ const $ = (selector) => document.querySelector(selector);
 const message = $('#message');
 const registrationSuccess = $('#registration-success');
 let paymentRefreshTimer = null;
+let pendingPaymentId = null;
 
 function say(text, ok = false) {
   message.textContent = text || '';
@@ -91,32 +92,56 @@ function renderDashboard(data) {
   }
 }
 
+function renderPendingPayment(payment) {
+  if (!payment?.id || !payment.qrImageUrl) {
+    clearQrCard();
+    return;
+  }
+  pendingPaymentId = payment.id;
+  $('#qr-image').src = payment.qrImageUrl;
+  $('#payment-status').textContent = payment.status || 'Pending';
+  $('#payment-reference').textContent = `Reference: ${payment.internalReference}`;
+  $('#qr-card').classList.remove('hidden');
+  if (!paymentRefreshTimer) paymentRefreshTimer = window.setInterval(refreshPaymentStatus, 5000);
+}
+
 async function load() {
   try {
     const data = await request('/api/account/me');
     renderDashboard(data);
+    renderPendingPayment(data.pendingPayment);
     return data;
   } catch {
+    clearQrCard();
     $('#guest').classList.remove('hidden');
     $('#dashboard').classList.add('hidden');
     return null;
   }
 }
 
+function clearQrCard() {
+  window.clearInterval(paymentRefreshTimer);
+  paymentRefreshTimer = null;
+  pendingPaymentId = null;
+  $('#qr-image').removeAttribute('src');
+  $('#payment-reference').textContent = '';
+  $('#qr-card').classList.add('hidden');
+}
+
 async function refreshPaymentStatus() {
   try {
     const data = await request('/api/account/me');
+    const transaction = data.transactions.find((item) => item.id === pendingPaymentId);
     renderDashboard(data);
-    const transaction = data.transactions[0];
     if (transaction?.status === 'paid') {
-      $('#payment-status').textContent = 'Successful';
+      clearQrCard();
       say('Payment verified. Your email-alert subscription is active.', true);
-      window.clearInterval(paymentRefreshTimer);
-      paymentRefreshTimer = null;
     } else if (['failed', 'expired', 'cancelled', 'refunded'].includes(transaction?.status)) {
-      $('#payment-status').textContent = transaction.status[0].toUpperCase() + transaction.status.slice(1);
-      window.clearInterval(paymentRefreshTimer);
-      paymentRefreshTimer = null;
+      const status = transaction.status;
+      clearQrCard();
+      say(`This payment was ${status}. You may start a new payment when ready.`);
+    } else {
+      renderPendingPayment(data.pendingPayment);
     }
   } catch {
     say('Could not refresh payment status. Your payment will still be verified securely by PayMongo.');
@@ -179,17 +204,33 @@ $('#pay-button').addEventListener('click', async () => {
   button.disabled = true;
   try {
     const data = await request('/api/subscription/qrph', { method: 'POST', body: '{}' });
-    $('#qr-image').src = data.transaction.qrImageUrl;
-    $('#payment-status').textContent = 'Pending';
-    $('#payment-reference').textContent = `Reference: ${data.transaction.internalReference}`;
-    $('#qr-card').classList.remove('hidden');
+    renderPendingPayment(data.transaction);
     say('Your QR Ph payment is pending until verified by PayMongo.', true);
-    window.clearInterval(paymentRefreshTimer);
-    paymentRefreshTimer = window.setInterval(refreshPaymentStatus, 5000);
   } catch (error) {
     say(error.message);
   } finally {
     window.setTimeout(() => { button.disabled = false; }, 1000);
+  }
+});
+
+$('#cancel-payment').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  if (!pendingPaymentId) return;
+  button.disabled = true;
+  button.textContent = 'Cancelling…';
+  try {
+    await request(`/api/subscription/transactions/${encodeURIComponent(pendingPaymentId)}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    });
+    clearQrCard();
+    await load();
+    say('Pending payment cancelled. The QR code has been removed. You can start a new payment when ready.', true);
+  } catch (error) {
+    say(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Cancel pending payment';
   }
 });
 

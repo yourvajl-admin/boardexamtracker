@@ -35,6 +35,7 @@ const outfitSaveButton = document.querySelector('#outfit-save-button');
 const outfitCancelEditButton = document.querySelector('#outfit-cancel-edit');
 let subscribers = [];
 let viewerRefreshTimer = null;
+let subscriberRefreshTimer = null;
 let blogPosts = [];
 let editingBlogPost = null;
 let removeExistingBlogPhoto = false;
@@ -87,28 +88,25 @@ function renderSubscribers() {
     actions.className = 'subscriber-actions';
     const resendButton = document.createElement('button');
     const button = document.createElement('button');
-    const grantButton = document.createElement('button');
     emailCell.textContent = subscriber.email;
     statusCell.textContent = `${subscriber.status}${subscriber.subscriptionStatus ? ` · ${subscriber.subscriptionStatus}` : ''}${subscriber.subscriptionExpiresAt ? ` · expires ${new Date(subscriber.subscriptionExpiresAt).toLocaleDateString('en-PH', { timeZone: 'Asia/Manila' })}` : ''}`;
+    const paidBadge = document.createElement('span');
+    paidBadge.className = `paid-badge ${subscriber.paid ? 'is-paid' : ''}`;
+    paidBadge.textContent = subscriber.paid ? 'Paid' : 'Unpaid';
+    statusCell.append(paidBadge);
     resendButton.className = 'resend-button';
     resendButton.type = 'button';
     resendButton.textContent = 'Resend alert';
-    resendButton.disabled = subscriber.status !== 'Confirmed';
-    resendButton.title = resendButton.disabled ? 'Only confirmed subscribers can receive alerts.' : `Send the latest result alert to ${subscriber.email}`;
+    resendButton.disabled = subscriber.alertEligible !== true;
+    resendButton.title = resendButton.disabled ? 'Only confirmed accounts with an active paid subscription can receive alerts.' : `Send the latest result alert to ${subscriber.email}`;
     resendButton.setAttribute('aria-label', `Resend latest result alert to ${subscriber.email}`);
     resendButton.addEventListener('click', () => resendSubscriberAlert(subscriber.email, resendButton));
-    grantButton.className = 'resend-button';
-    grantButton.type = 'button';
-    grantButton.textContent = 'Grant 30 days';
-    grantButton.disabled = subscriber.status !== 'Confirmed';
-    grantButton.title = 'Manually grant subscription access';
-    grantButton.addEventListener('click', () => grantSubscriber(subscriber.email, grantButton));
     button.className = 'unsubscribe-button';
     button.type = 'button';
     button.textContent = 'Unsubscribe';
     button.setAttribute('aria-label', `Unsubscribe ${subscriber.email}`);
     button.addEventListener('click', () => unsubscribeSubscriber(subscriber.email, button));
-    actions.append(grantButton, resendButton, button);
+    actions.append(resendButton, button);
     actionCell.append(actions);
     row.append(emailCell, statusCell, actionCell);
     subscriberRows.append(row);
@@ -160,25 +158,6 @@ function renderSubscriberPagination(pageCount) {
     }
   }
   addPageButton('Next', subscriberPage + 1, { disabled: subscriberPage === pageCount });
-}
-
-async function grantSubscriber(email, button) {
-  if (!window.confirm(`Manually grant 30 days of ADMIN-GRANTED access to ${email}?`)) return;
-  button.disabled = true;
-  button.textContent = 'Granting…';
-  try {
-    await request(`/api/admin/subscribers/${encodeURIComponent(email)}/grant-subscription`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ days: 30 }),
-    });
-    setDashboardStatus(`ADMIN-GRANTED access was added for ${email}.`, 'good');
-    await loadDashboard();
-  } catch (error) {
-    button.disabled = false;
-    button.textContent = 'Grant 30 days';
-    setDashboardStatus(error.message, 'bad');
-  }
 }
 
 async function resendSubscriberAlert(email, button) {
@@ -480,22 +459,36 @@ adsToggleButton.addEventListener('click', async () => {
   }
 });
 
+async function loadSubscribers() {
+  const [data, subscriptionData] = await Promise.all([
+    request('/api/admin/subscribers'),
+    request('/api/admin/subscriptions'),
+  ]);
+  const subscriptionByEmail = new Map((subscriptionData.subscribers || []).map((item) => [item.email, item]));
+  subscribers = data.subscribers.map((item) => ({ ...item, ...(subscriptionByEmail.get(item.email) || {}) }));
+  renderSubscribers();
+  return data;
+}
+
+async function refreshSubscriberList() {
+  try {
+    await loadSubscribers();
+  } catch (error) {
+    setDashboardStatus(`Could not refresh subscriber payment statuses: ${error.message}`, 'bad');
+  }
+}
+
 async function loadDashboard() {
   showView('dashboard-view');
   setDashboardStatus('Loading subscriber addresses…');
   try {
-    const data = await request('/api/admin/subscribers');
-    let subscriptionData = null;
-    try { subscriptionData = await request('/api/admin/subscriptions'); } catch {}
-    const subscriptionByEmail = new Map((subscriptionData?.subscribers || []).map((item) => [item.email, item]));
-    subscribers = data.subscribers.map((item) => ({ ...item, ...(subscriptionByEmail.get(item.email) || {}) }));
-    renderSubscribers();
+    const data = await loadSubscribers();
     if (!data.persistentStorage && data.production) {
       setDashboardStatus('Persistent subscriber storage is not connected. Add UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN in Vercel to reliably store and manage subscribers.', 'bad');
     } else if (data.migration?.imported > 0) {
       setDashboardStatus(`Restored ${data.migration.imported} subscriber${data.migration.imported === 1 ? '' : 's'} from the previous Redis database. The original records were kept, and no emails were sent.`, 'good');
     } else {
-      setDashboardStatus('Only admins can see this list. A manual unsubscribe removes the address from future alerts.', 'good');
+      setDashboardStatus('Paid status is automatic after verified payment. Only active paid accounts receive email alerts.', 'good');
     }
     await loadAdsControl();
     await refreshViewerCount();
@@ -927,6 +920,8 @@ function syncAdminTileBodyState() {
 }
 
 function closeAdminTiles({ returnFocusTo = null } = {}) {
+  window.clearInterval(subscriberRefreshTimer);
+  subscriberRefreshTimer = null;
   for (const modal of tileModals) {
     if (modal.hidden) continue;
     modal.hidden = true;
@@ -949,6 +944,10 @@ function openAdminTile(modalId) {
   if (trigger) trigger.setAttribute('aria-expanded', 'true');
   syncAdminTileBodyState();
   modal.querySelector('.admin-tile-close')?.focus();
+  if (modalId === 'tile-subscribers') {
+    void refreshSubscriberList();
+    subscriberRefreshTimer = window.setInterval(refreshSubscriberList, 30_000);
+  }
 }
 
 for (const trigger of tileTriggers) {

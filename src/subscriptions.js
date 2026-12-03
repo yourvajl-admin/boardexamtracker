@@ -174,12 +174,26 @@ async function saveSubscriber(subscriber) {
   await redisCommand('HSET', SUBSCRIBERS_KEY, subscriber.email, JSON.stringify(subscriber));
 }
 
+function isEligibleForEmailAlerts(subscriber, now = Date.now()) {
+  const expiresAt = Number(subscriber?.subscription?.expiresAt) || 0;
+  return Boolean(
+    subscriber?.confirmedAt
+    && subscriber?.unsubscribeToken
+    && !subscriber?.alertOptedOutAt
+    && !subscriber?.deactivatedAt
+    && subscriber?.subscription?.source === 'PAYMONGO'
+    && expiresAt > now
+  );
+}
+
 function publicSubscriber(subscriber, now = Date.now()) {
   const subscription = subscriber?.subscription || {};
   const expiresAt = Number(subscription.expiresAt) || null;
   const startedAt = Number(subscription.startedAt) || null;
   const firstSubscribedAt = Number(subscription.firstSubscribedAt) || null;
+  const paid = subscription.source === 'PAYMONGO' || Number(subscription.lastPaidAt) > 0;
   const active = Boolean(subscriber?.confirmedAt)
+    && subscription.source === 'PAYMONGO'
     && !subscriber?.deactivatedAt
     && expiresAt !== null
     && expiresAt > now;
@@ -190,15 +204,17 @@ function publicSubscriber(subscriber, now = Date.now()) {
     emailVerified: Boolean(subscriber?.confirmedAt),
     accountCreatedAt: Number(subscriber?.createdAt) || null,
     accountStatus: subscriber?.deactivatedAt ? 'deactivated' : 'active',
-    subscriptionStatus: active ? 'active' : expiresAt ? 'expired' : 'free',
+    subscriptionStatus: active ? 'active' : expiresAt && expiresAt <= now ? 'expired' : 'free',
+    paid,
     subscriptionPriceCentavos: 2000,
     subscriptionPrice: 'PHP 20.00',
     firstSubscribedAt,
     subscriptionStartedAt: startedAt,
     subscriptionExpiresAt: expiresAt,
+    lastSuccessfulPaymentDate: Number(subscription.lastPaidAt) || null,
     remainingDays: active ? Math.max(0, Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000))) : 0,
     subscriptionSource: subscription.source || null,
-    alertEligible: active,
+    alertEligible: active && isEligibleForEmailAlerts(subscriber, now),
   };
 }
 
@@ -260,10 +276,7 @@ async function listConfirmedSubscribers() {
 
 async function listEligibleAlertSubscribers() {
   const now = Date.now();
-  return (await allSubscribers()).filter((item) => {
-    const expiresAt = Number(item?.subscription?.expiresAt) || 0;
-    return Boolean(item.confirmedAt && item.unsubscribeToken && !item.alertOptedOutAt && !item.deactivatedAt && expiresAt > now);
-  });
+  return (await allSubscribers()).filter((item) => isEligibleForEmailAlerts(item, now));
 }
 
 async function listSubscribersForAdmin() {
@@ -312,6 +325,7 @@ module.exports = {
   saveSubscriber,
   allSubscribers,
   publicSubscriber,
+  isEligibleForEmailAlerts,
   listConfirmedSubscribers,
   listEligibleAlertSubscribers,
   listSubscribersForAdmin,

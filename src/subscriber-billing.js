@@ -104,10 +104,10 @@ function verifiedPaymentMatches(transaction, intent) {
   );
 }
 
-async function applyVerifiedPayment(transaction, intent, { adminGranted = false } = {}) {
+async function applyVerifiedPayment(transaction, intent) {
   if (!transaction) throw new Error('Payment transaction was not found.');
-  if (transaction.status === 'paid' || transaction.status === 'admin-granted') return { transaction, alreadyProcessed: true };
-  if (!adminGranted && !verifiedPaymentMatches(transaction, intent)) throw new Error('PayMongo payment verification failed.');
+  if (transaction.status === 'paid') return { transaction, alreadyProcessed: true };
+  if (!verifiedPaymentMatches(transaction, intent)) throw new Error('PayMongo payment verification failed.');
   const subscriber = await findSubscriberByEmail(transaction.subscriberEmail);
   if (!subscriber || subscriber.id !== transaction.subscriberId) throw new Error('The payment subscriber could not be verified.');
 
@@ -120,12 +120,13 @@ async function applyVerifiedPayment(transaction, intent, { adminGranted = false 
     firstSubscribedAt: Number(subscriber.subscription?.firstSubscribedAt) || now,
     startedAt: startsAt,
     expiresAt,
-    source: adminGranted ? 'ADMIN-GRANTED' : 'PAYMONGO',
+    lastPaidAt: now,
+    source: 'PAYMONGO',
   };
   await saveSubscriber(subscriber);
 
-  transaction.status = adminGranted ? 'admin-granted' : 'paid';
-  transaction.source = adminGranted ? 'ADMIN-GRANTED' : 'PAYMONGO';
+  transaction.status = 'paid';
+  transaction.source = 'PAYMONGO';
   transaction.paidAt = now;
   transaction.subscriptionStartAt = startsAt;
   transaction.subscriptionExpiresAt = expiresAt;
@@ -138,33 +139,11 @@ async function applyVerifiedPayment(transaction, intent, { adminGranted = false 
   return { transaction, subscriber, alreadyProcessed: false };
 }
 
-async function grantSubscription(subscriber, { days = PERIOD_DAYS, reason = 'ADMIN-GRANTED' } = {}) {
-  if (!subscriber?.id || !subscriber?.email) throw new Error('Subscriber was not found.');
-  if (!Number.isInteger(days) || days < 1 || days > 3650) throw new Error('Subscription days must be between 1 and 3650.');
-  const transaction = await createPendingTransaction(subscriber);
-  const now = Date.now();
-  const previousExpiresAt = Number(subscriber.subscription?.expiresAt) || 0;
-  const startsAt = previousExpiresAt > now ? previousExpiresAt : now;
-  const expiresAt = startsAt + days * 24 * 60 * 60 * 1000;
-  subscriber.subscription = {
-    status: 'active', firstSubscribedAt: Number(subscriber.subscription?.firstSubscribedAt) || now,
-    startedAt: startsAt, expiresAt, source: reason,
-  };
-  await saveSubscriber(subscriber);
-  transaction.status = 'admin-granted';
-  transaction.source = reason;
-  transaction.amount = 0;
-  transaction.paidAt = now;
-  transaction.subscriptionStartAt = startsAt;
-  transaction.subscriptionExpiresAt = expiresAt;
-  await saveTransaction(transaction);
-  return { transaction, subscriber };
-}
-
 async function updateTransactionStatus(paymentIntentId, status) {
   const transaction = await getTransactionByPaymentIntent(paymentIntentId);
   if (!transaction || transaction.status === 'paid') return transaction;
   transaction.status = status;
+  if (status !== 'pending') delete transaction.qrImageUrl;
   await saveTransaction(transaction);
   return transaction;
 }
@@ -217,29 +196,23 @@ async function getSubscriberDashboard(email) {
   if (!subscriber) return null;
   const transactions = (await listTransactions()).filter((transaction) => transaction.subscriberEmail === subscriber.email);
   const lastPaid = transactions.find((transaction) => transaction.status === 'paid');
+  const pending = await findOpenPendingTransaction(subscriber.email);
   const dashboard = publicSubscriber(subscriber);
-  dashboard.lastSuccessfulPaymentDate = lastPaid?.paidAt || null;
+  dashboard.lastSuccessfulPaymentDate = lastPaid?.paidAt || dashboard.lastSuccessfulPaymentDate;
   dashboard.lastPaymentAmount = lastPaid?.amount || null;
   dashboard.lastPaymentReference = lastPaid?.internalReference || null;
   dashboard.lastPaymentMethod = lastPaid?.paymentMethod || null;
-  return { subscriber: dashboard, transactions };
-}
-
-async function setSubscriptionExpiration(subscriber, expiresAt) {
-  if (!subscriber?.id || !subscriber?.email) throw new Error('Subscriber was not found.');
-  const timestamp = typeof expiresAt === 'string' ? Date.parse(expiresAt) : Number(expiresAt);
-  if (!Number.isFinite(timestamp) || timestamp <= 0) throw new Error('Enter a valid subscription expiration date.');
-  const now = Date.now();
-  subscriber.subscription = {
-    ...(subscriber.subscription || {}),
-    status: timestamp > now ? 'active' : 'expired',
-    firstSubscribedAt: Number(subscriber.subscription?.firstSubscribedAt) || now,
-    startedAt: Number(subscriber.subscription?.startedAt) || now,
-    expiresAt: timestamp,
-    source: 'ADMIN-GRANTED',
+  return {
+    subscriber: dashboard,
+    transactions,
+    pendingPayment: pending?.qrImageUrl ? {
+      id: pending.id,
+      internalReference: pending.internalReference,
+      status: pending.status,
+      qrImageUrl: pending.qrImageUrl,
+      expiresAt: pending.expiresAt,
+    } : null,
   };
-  await saveSubscriber(subscriber);
-  return subscriber;
 }
 
 async function getAdminSubscriptionOverview() {
@@ -251,7 +224,7 @@ async function getAdminSubscriptionOverview() {
     const paid = transactions.find((transaction) => transaction.subscriberEmail === subscriber.email && transaction.status === 'paid');
     return {
       ...publicRecord,
-      lastSuccessfulPaymentDate: paid?.paidAt || null,
+      lastSuccessfulPaymentDate: paid?.paidAt || publicRecord.lastSuccessfulPaymentDate,
       lastPaymentAmount: paid?.amount || null,
       lastPaymentReference: paid?.internalReference || null,
       lastPaymentMethod: paid?.paymentMethod || null,
@@ -262,7 +235,7 @@ async function getAdminSubscriptionOverview() {
     stats: {
       totalRegisteredUsers: projected.length,
       freeUsers: projected.filter((item) => item.subscriptionStatus === 'free').length,
-      paidSubscribers: projected.filter((item) => item.firstSubscribedAt).length,
+      paidSubscribers: projected.filter((item) => item.paid).length,
       activePaidSubscribers: projected.filter((item) => item.subscriptionStatus === 'active').length,
       expiredSubscribers: projected.filter((item) => item.subscriptionStatus === 'expired').length,
       newSubscribersThisMonth: projected.filter((item) => item.accountCreatedAt && item.accountCreatedAt >= monthStart).length,
@@ -280,15 +253,14 @@ module.exports = {
   applyVerifiedPayment,
   attachPaymentIntent,
   createPendingTransaction,
+  getTransaction,
   getAdminSubscriptionOverview,
   findOpenPendingTransaction,
   getSubscriberDashboard,
-  setSubscriptionExpiration,
   getTransactionByPaymentIntent,
   recordWebhookEvent,
   acquirePaymentLock,
   releasePaymentLock,
-  grantSubscription,
   toSafeTransaction,
   updateTransactionStatus,
   verifiedPaymentMatches,

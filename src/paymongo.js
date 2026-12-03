@@ -69,6 +69,10 @@ async function retrievePaymentIntent(id) {
   return request(`/payment_intents/${encodeURIComponent(id)}`);
 }
 
+async function cancelPaymentIntent(id) {
+  return request(`/payment_intents/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+}
+
 function verifyWebhook(rawBody, signatureHeader) {
   const { webhookSecret, mode } = config();
   if (!webhookSecret) return false;
@@ -93,4 +97,4 @@ function extractPaymentIntentId(event) {
   ).trim() || null;
 }
 
-module.exports = { QRPH, config, createQrPhPayment, retrievePaymentIntent, verifyWebhook, extractPaymentIntentId };
+module.exports = { QRPH, config, createQrPhPayment, retrievePaymentIntent, cancelPaymentIntent, verifyWebhook, extractPaymentIntentId };
