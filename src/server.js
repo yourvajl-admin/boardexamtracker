@@ -3,7 +3,7 @@ require('./env').loadLocalEnv();
 const express = require('express');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, randomBytes } = require('node:crypto');
 const { fetchResults, fetchAnnouncementLinks, normalizeUrl, SOURCE_URL, PROFESSION_CATEGORIES } = require('./scraper');
 const bundledResultSnapshot = require('./fallback-results.json');
 const bundledAnnouncementLinks = require('./fallback-announcement-links.json');
@@ -19,13 +19,22 @@ const {
   confirmSubscriber,
   isPersistentStorageConfigured,
   listConfirmedSubscribers,
+  listEligibleAlertSubscribers,
   listSubscribersForAdmin,
   migrateLegacySubscribers,
   markConfirmationSent,
   removeSubscriber,
   removeSubscriberByEmail,
   redisCommand,
+  findSubscriberByEmail,
+  saveSubscriber,
+  allSubscribers,
+  publicSubscriber,
+  expireSubscriptions,
 } = require('./subscriptions');
+const { config: subscriberAuthConfig, hashPassword, verifyPassword, createSession: createSubscriberSession, readSession: readSubscriberSession, setSessionCookie: setSubscriberSessionCookie, clearSessionCookie: clearSubscriberSessionCookie } = require('./subscriber-auth');
+const { config: paymongoConfig, createQrPhPayment, retrievePaymentIntent, verifyWebhook, extractPaymentIntentId } = require('./paymongo');
+const { PRICE_CENTAVOS, CURRENCY, attachPaymentIntent, applyVerifiedPayment, createPendingTransaction, findOpenPendingTransaction, getAdminSubscriptionOverview, getSubscriberDashboard, getTransactionByPaymentIntent, grantSubscription, recordWebhookEvent, updateTransactionStatus, webhookAlreadyHandled, acquirePaymentLock, releasePaymentLock, setSubscriptionExpiration } = require('./subscriber-billing');
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -408,6 +417,48 @@ async function saveOutfit(outfit, imageData) {
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.post('/api/webhooks/paymongo', express.raw({ type: 'application/json', limit: '256kb' }), async (req, res) => {
+  const rawBody = Buffer.isBuffer(req.body) ? req.body.toString('utf8') : '';
+  const signature = req.get('paymongo-signature') || req.get('x-paymongo-signature');
+  if (!rawBody || !verifyWebhook(rawBody, signature)) return res.status(401).json({ error: 'Invalid webhook signature.' });
+  let event;
+  try { event = JSON.parse(rawBody); } catch { return res.status(400).json({ error: 'Invalid webhook payload.' }); }
+  const attributes = event?.data?.attributes || {};
+  const eventId = event?.data?.id;
+  const type = attributes.type;
+  const resource = attributes.data || {};
+  const paymentIntentId = extractPaymentIntentId(event);
+  if (!eventId || !paymentIntentId || typeof type !== 'string') return res.status(400).json({ error: 'Incomplete PayMongo webhook.' });
+  let paymentLock;
+  try {
+    if (await webhookAlreadyHandled(eventId)) return res.json({ received: true, duplicate: true });
+    paymentLock = await acquirePaymentLock(paymentIntentId);
+    if (!paymentLock) return res.status(409).json({ error: 'Payment is already being processed.' });
+    const transaction = await getTransactionByPaymentIntent(paymentIntentId);
+    if (!transaction) return res.json({ received: true, ignored: true });
+    if (['payment.paid', 'qrph.paid', 'checkout_session.payment.paid', 'link.payment.paid'].includes(type)) {
+      const intent = await retrievePaymentIntent(paymentIntentId);
+      const applied = await applyVerifiedPayment(transaction, intent);
+      if (!applied.alreadyProcessed && isEmailConfigured()) {
+        await sendEmail({
+          to: applied.subscriber.email,
+          subject: 'Your BoardExamTracker email alerts are active',
+          html: '<p>Your PHP 20.00 payment was verified. Your BoardExamTracker email alerts are active for 30 days.</p>',
+          text: 'Your PHP 20.00 payment was verified. Your BoardExamTracker email alerts are active for 30 days.',
+          idempotencyKey: `subscription-payment-${applied.transaction.id}`,
+        });
+      }
+    } else if (['payment.failed', 'qrph.expired', 'payment.expired', 'payment.cancelled', 'payment.refunded'].includes(type)) {
+      const status = type.includes('expired') ? 'expired' : type.includes('cancelled') ? 'cancelled' : type.includes('refunded') ? 'refunded' : 'failed';
+      await updateTransactionStatus(paymentIntentId, status);
+    }
+    await recordWebhookEvent(eventId, type, 'processed');
+    return res.json({ received: true });
+  } catch (error) {
+    console.error('PayMongo webhook processing failed:', error.message);
+    return res.status(500).json({ error: 'Webhook processing failed.' });
+  } finally { await releasePaymentLock(paymentLock).catch(() => {}); }
+});
 app.use((req, res, next) => {
   const isCronPayload = req.method === 'POST' && ['/api/cron/check-results', '/api/cron/cache-announcement-links', '/api/cron/announcement-link-backfill', '/api/cron/check-status'].includes(req.path);
   const isBlogWrite = ['POST', 'PUT'].includes(req.method) && req.path.startsWith('/api/admin/blog/posts');
@@ -554,8 +605,174 @@ app.get('/admin', (_req, res) => {
   res.redirect(302, '/admin.html');
 });
 app.get('/blog', (_req, res) => res.redirect(302, '/blog.html'));
+app.get('/alerts', (_req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'alerts.html'), { headers: { 'Cache-Control': 'no-store' } }));
 app.get('/latest-results', (_req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'latest-results.html'), { headers: { 'Cache-Control': 'no-cache, must-revalidate' } }));
 app.get('/professions', (_req, res) => res.sendFile(path.join(__dirname, '..', 'public', 'professions.html'), { headers: { 'Cache-Control': 'no-cache, must-revalidate' } }));
+
+function validEmail(value) {
+  return typeof value === 'string' && /^[-!#$%&'*+/0-9=?A-Z^_`{|}~.]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$/i.test(value) && value.length <= 254;
+}
+function currentSubscriber(req) {
+  const config = subscriberAuthConfig();
+  return config.configured ? readSubscriberSession(req, config.secret) : null;
+}
+async function requireSubscriber(req, res, next) {
+  const session = currentSubscriber(req);
+  if (!session) return res.status(401).json({ error: 'Subscriber sign-in required.' });
+  const subscriber = await findSubscriberByEmail(session.email);
+  if (!subscriber || subscriber.id !== session.sub || subscriber.deactivatedAt) return res.status(401).json({ error: 'Subscriber session is no longer valid.' });
+  req.subscriber = subscriber;
+  return next();
+}
+function accountConfigError(res) {
+  if (!subscriberAuthConfig().configured) {
+    res.status(503).json({ error: 'Subscriber accounts are not configured yet.' });
+    return true;
+  }
+  if (!isPersistentStorageConfigured()) {
+    res.status(503).json({ error: 'Subscriber storage is not configured yet.' });
+    return true;
+  }
+  return false;
+}
+function confirmationMessage(token) {
+  const confirmationUrl = `${publicBaseUrl()}/api/email/confirm?token=${encodeURIComponent(token)}`;
+  return {
+    subject: 'Verify your BoardExamTracker account email',
+    html: `<p>Verify your email before receiving BoardExamTracker email alerts.</p><p><a href="${escapeEmailHtml(confirmationUrl)}">Verify email address</a></p>`,
+    text: `Verify your BoardExamTracker email address: ${confirmationUrl}`,
+  };
+}
+
+app.post('/api/account/register', async (req, res) => {
+  if (accountConfigError(res)) return;
+  const fullName = typeof req.body?.fullName === 'string' ? req.body.fullName.trim().replace(/\s+/g, ' ') : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+  if (!fullName || fullName.length > 120 || !validEmail(email)) return res.status(400).json({ error: 'Enter your full name and a valid email address.' });
+  if (password !== confirmPassword) return res.status(400).json({ error: 'Passwords do not match.' });
+  let passwordHash;
+  try { passwordHash = hashPassword(password); } catch (error) { return res.status(400).json({ error: error.message }); }
+  try {
+    const existing = await findSubscriberByEmail(email);
+    if (existing?.passwordHash) return res.status(409).json({ error: 'An account already exists for this email. Please sign in instead.' });
+    if (existing?.confirmedAt) return res.status(409).json({ error: 'This email is already registered for alerts. Contact support to claim the existing record securely.' });
+    const subscriber = existing || { id: randomUUID(), email, createdAt: Date.now(), unsubscribeToken: randomBytes(32).toString('hex') };
+    subscriber.fullName = fullName;
+    subscriber.passwordHash = passwordHash;
+    subscriber.confirmedAt = null;
+    await saveSubscriber(subscriber);
+    const pending = await addPendingSubscriber(email);
+    if (pending.status !== 'confirmation-required') throw new Error('Could not prepare email verification.');
+    if (!isEmailConfigured()) return res.status(503).json({ error: 'Email verification is not configured yet.' });
+    await sendEmail({ to: email, ...confirmationMessage(pending.token) });
+    await markConfirmationSent(pending.token);
+    return res.status(201).json({ created: true, message: 'Check your email to verify your account before subscribing.' });
+  } catch (error) {
+    console.error('Could not register subscriber account:', error.message);
+    return res.status(503).json({ error: 'Could not create the account. Please try again later.' });
+  }
+});
+
+app.post('/api/account/login', async (req, res) => {
+  if (accountConfigError(res)) return;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  try {
+    const subscriber = await findSubscriberByEmail(email);
+    if (!subscriber?.passwordHash || !verifyPassword(password, subscriber.passwordHash) || subscriber.deactivatedAt) return res.status(401).json({ error: 'Email or password is incorrect.' });
+    setSubscriberSessionCookie(res, req, createSubscriberSession(subscriber, subscriberAuthConfig().secret));
+    return res.json({ authenticated: true, subscriber: publicSubscriber(subscriber) });
+  } catch (error) {
+    console.error('Subscriber login failed:', error.message);
+    return res.status(503).json({ error: 'Could not sign in right now.' });
+  }
+});
+
+app.post('/api/account/logout', (req, res) => { clearSubscriberSessionCookie(res, req); return res.json({ authenticated: false }); });
+app.get('/api/account/me', requireSubscriber, async (req, res) => {
+  try { return res.json(await getSubscriberDashboard(req.subscriber.email)); }
+  catch { return res.status(503).json({ error: 'Could not load the subscriber dashboard.' }); }
+});
+
+app.post('/api/account/change-email', requireSubscriber, async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!validEmail(email)) return res.status(400).json({ error: 'Enter a valid new email address.' });
+  if (email === req.subscriber.email) return res.status(400).json({ error: 'Enter an email address different from your current address.' });
+  if (!isEmailConfigured()) return res.status(503).json({ error: 'Email verification is not configured yet.' });
+  try {
+    const existing = await findSubscriberByEmail(email);
+    if (existing) return res.status(409).json({ error: 'That email address is already registered.' });
+    const token = randomBytes(32).toString('hex');
+    req.subscriber.pendingEmail = email;
+    req.subscriber.pendingEmailToken = token;
+    req.subscriber.pendingEmailExpiresAt = Date.now() + 60 * 60 * 1000;
+    await saveSubscriber(req.subscriber);
+    const url = `${publicBaseUrl()}/api/email/change-confirm?token=${encodeURIComponent(token)}`;
+    await sendEmail({
+      to: email,
+      subject: 'Verify your new BoardExamTracker email address',
+      html: `<p>Verify this email address for your BoardExamTracker account:</p><p><a href="${escapeEmailHtml(url)}">Verify new email address</a></p>`,
+      text: `Verify your new BoardExamTracker email address: ${url}`,
+    });
+    return res.json({ message: 'Check the new email inbox for a verification link.' });
+  } catch (error) {
+    console.error('Could not start email change:', error.message);
+    return res.status(503).json({ error: 'Could not verify the new email address.' });
+  }
+});
+
+app.post('/api/account/forgot-password', async (req, res) => {
+  if (accountConfigError(res)) return;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  try {
+    const subscriber = validEmail(email) ? await findSubscriberByEmail(email) : null;
+    if (subscriber?.passwordHash && isEmailConfigured()) {
+      const token = randomBytes(32).toString('hex');
+      subscriber.passwordResetToken = token;
+      subscriber.passwordResetExpiresAt = Date.now() + 60 * 60 * 1000;
+      await saveSubscriber(subscriber);
+      const url = `${publicBaseUrl()}/alerts?reset=${encodeURIComponent(token)}`;
+      await sendEmail({ to: email, subject: 'Reset your BoardExamTracker password', html: `<p>Reset your password: <a href="${escapeEmailHtml(url)}">Reset password</a></p>`, text: `Reset your BoardExamTracker password: ${url}` });
+    }
+    return res.json({ message: 'If an account exists for that email, a reset link has been sent.' });
+  } catch { return res.status(503).json({ error: 'Could not process the password reset request.' }); }
+});
+
+app.post('/api/account/reset-password', async (req, res) => {
+  if (accountConfigError(res)) return;
+  const token = typeof req.body?.token === 'string' ? req.body.token : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+  if (!/^[a-f0-9]{64}$/.test(token) || password !== confirmPassword) return res.status(400).json({ error: 'Invalid reset request.' });
+  try {
+    const subscriber = (await allSubscribers()).find((item) => item.passwordResetToken === token && item.passwordResetExpiresAt > Date.now());
+    if (!subscriber) return res.status(400).json({ error: 'This password reset link has expired.' });
+    subscriber.passwordHash = hashPassword(password);
+    delete subscriber.passwordResetToken; delete subscriber.passwordResetExpiresAt;
+    await saveSubscriber(subscriber);
+    return res.json({ reset: true });
+  } catch (error) { return res.status(400).json({ error: error.message || 'Could not reset the password.' }); }
+});
+
+app.post('/api/subscription/qrph', requireSubscriber, async (req, res) => {
+  if (!req.subscriber.confirmedAt) return res.status(403).json({ error: 'Verify your email address before subscribing.' });
+  if (!paymongoConfig().configured) return res.status(503).json({ error: 'QR Ph payments are not configured yet.' });
+  try {
+    const existing = await findOpenPendingTransaction(req.subscriber.email);
+    if (existing?.qrImageUrl) {
+      return res.json({ transaction: { id: existing.id, internalReference: existing.internalReference, amount: PRICE_CENTAVOS, currency: CURRENCY, paymentMethod: 'QR Ph', status: 'pending', qrImageUrl: existing.qrImageUrl, expiresAt: existing.expiresAt } });
+    }
+    const transaction = await createPendingTransaction(req.subscriber);
+    const payment = await createQrPhPayment({ internalReference: transaction.internalReference, subscriberId: req.subscriber.id });
+    await attachPaymentIntent(transaction, payment);
+    return res.status(201).json({ transaction: { id: transaction.id, internalReference: transaction.internalReference, amount: PRICE_CENTAVOS, currency: CURRENCY, paymentMethod: 'QR Ph', status: 'pending', qrImageUrl: payment.qrImageUrl, expiresAt: payment.expiresAt } });
+  } catch (error) {
+    console.error('Could not create QR Ph payment:', error.message);
+    return res.status(502).json({ error: 'Could not create your QR Ph payment. Please try again.' });
+  }
+});
 app.get('/api/admin/session', (_req, res) => {
   const config = adminConfig();
   res.json({ configured: config.configured, authenticated: config.configured && isAuthenticated(_req) });
@@ -659,6 +876,46 @@ app.get('/api/admin/subscribers', requireAdmin, async (_req, res) => {
     console.error('Could not load admin subscriber list:', error.message);
     return res.status(503).json({ error: 'Subscriber storage is unavailable. Check the private storage settings.' });
   }
+});
+app.get('/api/admin/subscriptions', requireAdmin, async (_req, res) => {
+  try { return res.json(await getAdminSubscriptionOverview()); }
+  catch (error) { console.error('Could not load subscription management:', error.message); return res.status(503).json({ error: 'Subscription storage is unavailable.' }); }
+});
+app.post('/api/admin/subscriptions/expire-check', requireAdmin, async (_req, res) => {
+  try { return res.json(await expireSubscriptions()); }
+  catch (error) { console.error('Could not run subscription expiration check:', error.message); return res.status(503).json({ error: 'Subscription expiration check is unavailable.' }); }
+});
+app.post('/api/admin/subscribers/:email/grant-subscription', requireAdmin, async (req, res) => {
+  const email = String(req.params.email || '').trim().toLowerCase();
+  const days = Number(req.body?.days || 30);
+  if (!validEmail(email)) return res.status(400).json({ error: 'Invalid subscriber email.' });
+  try {
+    const subscriber = await findSubscriberByEmail(email);
+    if (!subscriber) return res.status(404).json({ error: 'Subscriber not found.' });
+    const result = await grantSubscription(subscriber, { days, reason: 'ADMIN-GRANTED' });
+    return res.json({ granted: true, transaction: result.transaction.id, expiresAt: result.subscriber.subscription.expiresAt });
+  } catch (error) { return res.status(400).json({ error: error.message || 'Could not grant access.' }); }
+});
+app.post('/api/admin/subscribers/:email/account-status', requireAdmin, async (req, res) => {
+  const email = String(req.params.email || '').trim().toLowerCase();
+  if (!validEmail(email) || typeof req.body?.active !== 'boolean') return res.status(400).json({ error: 'Invalid subscriber update.' });
+  try {
+    const subscriber = await findSubscriberByEmail(email);
+    if (!subscriber) return res.status(404).json({ error: 'Subscriber not found.' });
+    if (req.body.active) delete subscriber.deactivatedAt; else subscriber.deactivatedAt = Date.now();
+    await saveSubscriber(subscriber);
+    return res.json({ subscriber: publicSubscriber(subscriber) });
+  } catch { return res.status(503).json({ error: 'Could not update the subscriber.' }); }
+});
+app.post('/api/admin/subscribers/:email/subscription-expiration', requireAdmin, async (req, res) => {
+  const email = String(req.params.email || '').trim().toLowerCase();
+  if (!validEmail(email)) return res.status(400).json({ error: 'Invalid subscriber email.' });
+  try {
+    const subscriber = await findSubscriberByEmail(email);
+    if (!subscriber) return res.status(404).json({ error: 'Subscriber not found.' });
+    const updated = await setSubscriptionExpiration(subscriber, req.body?.expiresAt);
+    return res.json({ subscriber: publicSubscriber(updated), expiresAt: updated.subscription.expiresAt });
+  } catch (error) { return res.status(400).json({ error: error.message || 'Could not update the subscription.' }); }
 });
 app.get('/api/outfits', async (_req, res) => {
   try {
@@ -969,8 +1226,8 @@ app.post('/api/admin/subscribers/resend-alert', requireAdmin, async (req, res) =
   }
 
   try {
-    const subscriber = (await listConfirmedSubscribers()).find((item) => item.email === email);
-    if (!subscriber) return res.status(404).json({ error: 'No confirmed subscriber was found for this email.' });
+    const subscriber = (await listEligibleAlertSubscribers()).find((item) => item.email === email);
+    if (!subscriber) return res.status(404).json({ error: 'No eligible active subscriber was found for this email.' });
 
     const lastSentAt = adminResendAttempts.get(email) || 0;
     if (Date.now() - lastSentAt < 60_000) {
@@ -1293,7 +1550,7 @@ function createResultCardSvg(item) {
 }
 
 async function notifySubscribers(results) {
-  const subscribers = await listConfirmedSubscribers();
+  const subscribers = await listEligibleAlertSubscribers();
   if (!subscribers.length) return { recipients: 0, failed: 0 };
   const failureStatuses = {};
   let failures = 0;
@@ -1602,6 +1859,41 @@ app.post('/api/email/confirm', express.urlencoded({ extended: false, limit: '2kb
   emailResultPage(res, confirmed ? 'Email alerts activated' : 'Confirmation link expired', confirmed ? 'You will receive an email when new PRC exam results are found. You can unsubscribe from any alert email.' : 'Request a new confirmation email from the signup form and try again.', confirmed);
 });
 
+app.get('/api/email/change-confirm', (req, res) => {
+  const token = String(req.query.token || '');
+  if (!/^[a-f0-9]{64}$/.test(token)) return emailResultPage(res, 'Invalid email change link', 'This email verification link is not valid.', false);
+  res.type('html').send(emailActionPage('Verify new email address', 'Confirm this new address for your BoardExamTracker account.', token, '/api/email/change-confirm', 'Verify email'));
+});
+
+app.post('/api/email/change-confirm', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
+  const token = String(req.body?.token || '');
+  if (!/^[a-f0-9]{64}$/.test(token)) return emailResultPage(res, 'Invalid email change link', 'This email verification link is not valid.', false);
+  try {
+    const subscriber = (await allSubscribers()).find((item) =>
+      item.pendingEmailToken === token
+      && item.pendingEmailExpiresAt
+      && item.pendingEmailExpiresAt > Date.now()
+    );
+    if (!subscriber) return emailResultPage(res, 'Link expired', 'Request a new email verification link from your dashboard.', false);
+    const oldEmail = subscriber.email;
+    const newEmail = subscriber.pendingEmail;
+    if (!validEmail(newEmail) || await findSubscriberByEmail(newEmail)) {
+      return emailResultPage(res, 'Email already registered', 'That email address is no longer available. Choose another address.', false);
+    }
+    subscriber.email = newEmail;
+    subscriber.confirmedAt = Date.now();
+    delete subscriber.pendingEmail;
+    delete subscriber.pendingEmailToken;
+    delete subscriber.pendingEmailExpiresAt;
+    await saveSubscriber(subscriber);
+    if (oldEmail !== newEmail) await removeSubscriberByEmail(oldEmail);
+    return emailResultPage(res, 'Email address verified', `Your registered email address is now ${newEmail}.`, true);
+  } catch (error) {
+    console.error('Could not confirm email change:', error.message);
+    return emailResultPage(res, 'Email change failed', 'Could not update the email address. Please try again.', false);
+  }
+});
+
 app.get('/api/email/unsubscribe', (req, res) => {
   const token = String(req.query.token || '');
   if (!/^[a-f0-9]{64}$/.test(token)) return emailResultPage(res, 'Invalid unsubscribe link', 'This unsubscribe link is not valid.', false);
@@ -1871,10 +2163,15 @@ if (require.main === module) {
   app.listen(port, () => {
     console.log(`BoardExamTracker listening on http://localhost:${port}`);
     refresh().catch((error) => console.warn('Initial PRC refresh failed:', error.message));
+    expireSubscriptions().catch((error) => console.warn('Initial subscription expiration check failed:', error.message));
     const refreshTimer = setInterval(() => {
       refresh().catch((error) => console.warn('Scheduled PRC refresh failed:', error.message));
     }, AUTO_REFRESH_MS);
     refreshTimer.unref();
+    const expirationTimer = setInterval(() => {
+      expireSubscriptions().catch((error) => console.warn('Scheduled subscription expiration check failed:', error.message));
+    }, 24 * 60 * 60 * 1000);
+    expirationTimer.unref();
   });
 }
 

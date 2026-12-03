@@ -174,6 +174,34 @@ async function saveSubscriber(subscriber) {
   await redisCommand('HSET', SUBSCRIBERS_KEY, subscriber.email, JSON.stringify(subscriber));
 }
 
+function publicSubscriber(subscriber, now = Date.now()) {
+  const subscription = subscriber?.subscription || {};
+  const expiresAt = Number(subscription.expiresAt) || null;
+  const startedAt = Number(subscription.startedAt) || null;
+  const firstSubscribedAt = Number(subscription.firstSubscribedAt) || null;
+  const active = Boolean(subscriber?.confirmedAt)
+    && !subscriber?.deactivatedAt
+    && expiresAt !== null
+    && expiresAt > now;
+  return {
+    id: subscriber?.id || null,
+    fullName: subscriber?.fullName || '',
+    email: subscriber?.email || '',
+    emailVerified: Boolean(subscriber?.confirmedAt),
+    accountCreatedAt: Number(subscriber?.createdAt) || null,
+    accountStatus: subscriber?.deactivatedAt ? 'deactivated' : 'active',
+    subscriptionStatus: active ? 'active' : expiresAt ? 'expired' : 'free',
+    subscriptionPriceCentavos: 2000,
+    subscriptionPrice: 'PHP 20.00',
+    firstSubscribedAt,
+    subscriptionStartedAt: startedAt,
+    subscriptionExpiresAt: expiresAt,
+    remainingDays: active ? Math.max(0, Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000))) : 0,
+    subscriptionSource: subscription.source || null,
+    alertEligible: active,
+  };
+}
+
 async function deleteSubscriber(email) {
   return Number(await redisCommand('HDEL', SUBSCRIBERS_KEY, email)) > 0;
 }
@@ -214,6 +242,11 @@ async function confirmSubscriber(token) {
 async function removeSubscriber(token) {
   const subscriber = await findSubscriberByToken(token);
   if (!subscriber || subscriber.unsubscribeToken !== token) return false;
+  if (subscriber.passwordHash) {
+    subscriber.alertOptedOutAt = Date.now();
+    await saveSubscriber(subscriber);
+    return true;
+  }
   return deleteSubscriber(subscriber.email);
 }
 
@@ -223,6 +256,14 @@ async function removeSubscriberByEmail(email) {
 
 async function listConfirmedSubscribers() {
   return (await allSubscribers()).filter((item) => item.confirmedAt && item.unsubscribeToken);
+}
+
+async function listEligibleAlertSubscribers() {
+  const now = Date.now();
+  return (await allSubscribers()).filter((item) => {
+    const expiresAt = Number(item?.subscription?.expiresAt) || 0;
+    return Boolean(item.confirmedAt && item.unsubscribeToken && !item.alertOptedOutAt && !item.deactivatedAt && expiresAt > now);
+  });
 }
 
 async function listSubscribersForAdmin() {
@@ -247,16 +288,37 @@ async function getSubscriberCounts() {
   };
 }
 
+async function expireSubscriptions() {
+  const now = Date.now();
+  let expired = 0;
+  for (const subscriber of await allSubscribers()) {
+    const subscription = subscriber?.subscription;
+    const expiresAt = Number(subscription?.expiresAt) || 0;
+    if (expiresAt && expiresAt <= now && subscription.status !== 'expired') {
+      subscriber.subscription = { ...subscription, status: 'expired' };
+      await saveSubscriber(subscriber);
+      expired += 1;
+    }
+  }
+  return { expired, checkedAt: now };
+}
+
 module.exports = {
   addPendingSubscriber,
   confirmSubscriber,
   getSubscriberCounts,
   isPersistentStorageConfigured,
+  findSubscriberByEmail,
+  saveSubscriber,
+  allSubscribers,
+  publicSubscriber,
   listConfirmedSubscribers,
+  listEligibleAlertSubscribers,
   listSubscribersForAdmin,
   markConfirmationSent,
   migrateLegacySubscribers,
   removeSubscriber,
   removeSubscriberByEmail,
   redisCommand,
+  expireSubscriptions,
 };

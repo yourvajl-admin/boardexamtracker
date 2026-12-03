@@ -63,6 +63,21 @@ Set `PORT` to change the default port (3000). Email alerts use Resend and requir
 - `CRON_SECRET`: long random secret protecting checker endpoints; configure the same value in Vercel and as the Cloudflare Worker secret. The optional manual GitHub workflow uses the repository secret `BOARD_EXAMTRACKER_CRON_SECRET`.
 - `PRC_CHECKER_URL`: optional Worker HTTPS URL; defaults to the deployed BoardExamTracker PRC Worker URL and is used by the admin-only immediate-check button.
 
+### Paid QR Ph email alerts
+
+Board exam results remain free. Paid access applies only to automatic result emails. The subscriber page is `/alerts`: a verified account may voluntarily create a **one-time PHP 20.00 QR Ph** payment, which activates alerts for 30 days. There is no recurring charge or automatic renewal.
+
+Set these server-only production variables before enabling checkout:
+
+- `SUBSCRIBER_SESSION_SECRET`: random value of at least 32 characters for subscriber sessions.
+- `PAYMONGO_SECRET_KEY`: PayMongo secret API key. Never place it in browser code.
+- `PAYMONGO_WEBHOOK_SECRET`: signing secret for the PayMongo webhook.
+- `PAYMONGO_MODE`: `test` while testing, or `live` for production keys and live webhook signatures.
+
+Create a PayMongo webhook pointing to `https://www.boardexamtracker.com/api/webhooks/paymongo`, and subscribe it to `payment.paid`, `payment.failed`, and `qrph.expired`. The endpoint validates the raw signed payload and independently retrieves the payment intent before granting access; a success redirect or the browser UI cannot activate a subscription. The backend creates intents with `payment_method_allowed: ["qrph"]`, so cards, bank transfers, BNPL, and other wallets are rejected server-side. Configure only QR Ph in the PayMongo dashboard for this integration.
+
+Existing alert records remain in Redis as free, unsubscribed accounts until their owners create and verify an account and choose to pay. Result notifications are sent only when an address is verified, not deactivated, not opted out, and within an active paid period. The admin subscription endpoints support review and clearly labeled `ADMIN-GRANTED` access; they do not create a PayMongo payment.
+
 Copy `.env.example` to `.env`, fill in those values, then restart the server. Without email configuration, signup reports that alerts are unavailable. The Cloudflare Worker fetches the official listing and submits validated results to the existing server API. Upstash stores the shared result snapshot, durable URL-keyed announcement records, a date-ordered index, check status, and email-delivery idempotency keys. New records become visible through `/api/results` without a Vercel build or redeployment. The first successful run seeds the existing-result baseline without emailing old notices; later new announcements alert confirmed subscribers and link to the matching result page. The manual GitHub Actions workflow is available for diagnostics and is not scheduled, so it cannot compete with Cloudflare's cron.
 
 ### Cloudflare scheduled checker
