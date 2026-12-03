@@ -1,15 +1,220 @@
 const $ = (selector) => document.querySelector(selector);
 const message = $('#message');
-function say(text, ok = false) { message.textContent = text || ''; message.classList.toggle('ok', ok); }
-async function request(url, options = {}) { const response = await fetch(url, { headers: { 'Content-Type': 'application/json', ...(options.headers || {}) }, ...options }); const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(body.error || 'Something went wrong.'); return body; }
-function fmtDate(value) { return value ? new Intl.DateTimeFormat('en-PH', { dateStyle: 'medium', timeZone: 'Asia/Manila' }).format(new Date(value)) : '—'; }
-function renderDashboard(data) { const subscriber = data.subscriber; $('#guest').classList.add('hidden'); $('#dashboard').classList.remove('hidden'); $('#welcome').textContent = subscriber.fullName || subscriber.email; $('#status-list').innerHTML = `<dt>Full name</dt><dd>${subscriber.fullName || '—'}</dd><dt>Registered email</dt><dd>${subscriber.email}</dd><dt>Email verification</dt><dd>${subscriber.emailVerified ? 'Verified' : 'Not verified'}</dd><dt>Subscription</dt><dd>${subscriber.subscriptionStatus === 'active' ? 'Active Subscription' : subscriber.subscriptionStatus === 'expired' ? 'Subscription Expired' : 'Not Subscribed'}</dd><dt>Subscription price</dt><dd>₱20.00 / 30 days</dd><dt>First subscription date</dt><dd>${fmtDate(subscriber.firstSubscribedAt)}</dd><dt>Current subscription start date</dt><dd>${fmtDate(subscriber.subscriptionStartedAt)}</dd><dt>Subscription expiration date</dt><dd>${fmtDate(subscriber.subscriptionExpiresAt)}</dd><dt>Remaining days</dt><dd>${subscriber.remainingDays || 0}</dd><dt>Last successful payment date</dt><dd>${fmtDate(subscriber.lastSuccessfulPaymentDate)}</dd><dt>Last payment amount</dt><dd>${subscriber.lastPaymentAmount ? `₱${(subscriber.lastPaymentAmount / 100).toFixed(2)}` : '—'}</dd><dt>Payment reference</dt><dd>${subscriber.lastPaymentReference || '—'}</dd>`; $('#pay-button').textContent = subscriber.subscriptionStatus === 'active' ? 'Renew subscription for ₱20' : subscriber.subscriptionStatus === 'expired' ? 'Renew for ₱20' : 'Subscribe for ₱20'; $('#pay-button').disabled = !subscriber.emailVerified; $('#history').innerHTML = data.transactions.length ? data.transactions.map((t) => `<p><b>${t.status}</b> · ₱${(t.amount / 100).toFixed(2)} · ${fmtDate(t.paidAt || t.createdAt)} · ${t.paymentMethod || 'QR Ph'}<br><small>${t.internalReference}</small></p>`).join('') : 'No payments yet.'; }
-async function load() { try { renderDashboard(await request('/api/account/me')); } catch { $('#guest').classList.remove('hidden'); $('#dashboard').classList.add('hidden'); } }
-$('#register-form').addEventListener('submit', async (event) => { event.preventDefault(); const form = new FormData(event.currentTarget); try { const data = await request('/api/account/register', { method: 'POST', body: JSON.stringify(Object.fromEntries(form)) }); say(data.message, true); event.currentTarget.reset(); } catch (error) { say(error.message); } });
-$('#login-form').addEventListener('submit', async (event) => { event.preventDefault(); try { await request('/api/account/login', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))) }); await load(); say('Signed in.', true); } catch (error) { say(error.message); } });
-$('#logout').addEventListener('click', async () => { await request('/api/account/logout', { method: 'POST', body: '{}' }); await load(); });
-$('#forgot').addEventListener('click', async () => { const email = prompt('Enter your account email address.'); if (!email) return; try { const data = await request('/api/account/forgot-password', { method: 'POST', body: JSON.stringify({ email }) }); say(data.message, true); } catch (error) { say(error.message); } });
-$('#pay-button').addEventListener('click', async () => { const button = $('#pay-button'); button.disabled = true; try { const data = await request('/api/subscription/qrph', { method: 'POST', body: '{}' }); $('#qr-image').src = data.transaction.qrImageUrl; $('#payment-status').textContent = 'Pending'; $('#payment-reference').textContent = `Reference: ${data.transaction.internalReference}`; $('#qr-card').classList.remove('hidden'); say('Your QR Ph payment is pending until verified by PayMongo.', true); window.setTimeout(load, 5000); } catch (error) { say(error.message); } finally { window.setTimeout(() => { button.disabled = false; }, 1000); } });
-$('#change-email-form').addEventListener('submit', async (event) => { event.preventDefault(); const form = new FormData(event.currentTarget); try { const data = await request('/api/account/change-email', { method: 'POST', body: JSON.stringify(Object.fromEntries(form)) }); say(data.message, true); event.currentTarget.reset(); } catch (error) { say(error.message); } });
-const reset = new URLSearchParams(location.search).get('reset'); if (reset) { const password = prompt('Enter a new password (at least 10 characters).'); const confirmPassword = password && prompt('Confirm your new password.'); if (password && confirmPassword) request('/api/account/reset-password', { method: 'POST', body: JSON.stringify({ token: reset, password, confirmPassword }) }).then(() => say('Password reset. You can now sign in.', true)).catch((error) => say(error.message)); }
+const registrationSuccess = $('#registration-success');
+let paymentRefreshTimer = null;
+
+function say(text, ok = false) {
+  message.textContent = text || '';
+  message.classList.toggle('ok', ok);
+}
+
+async function request(url, options = {}) {
+  const response = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    ...options,
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || 'Something went wrong.');
+  return body;
+}
+
+function fmtDate(value) {
+  return value
+    ? new Intl.DateTimeFormat('en-PH', { dateStyle: 'medium', timeZone: 'Asia/Manila' }).format(new Date(value))
+    : '—';
+}
+
+document.querySelectorAll('.password-toggle').forEach((button) => {
+  const input = button.parentElement.querySelector('input');
+  const label = input.name === 'confirmPassword' ? 'confirmation password' : 'password';
+  button.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    button.textContent = show ? 'Hide' : 'Show';
+    button.setAttribute('aria-label', `${show ? 'Hide' : 'Show'} ${label}`);
+    button.setAttribute('aria-pressed', String(show));
+  });
+});
+
+function renderDashboard(data) {
+  const subscriber = data.subscriber;
+  $('#guest').classList.add('hidden');
+  $('#dashboard').classList.remove('hidden');
+  $('#welcome').textContent = subscriber.fullName || subscriber.email;
+
+  const statusFields = [
+    ['Full name', subscriber.fullName || '—'],
+    ['Registered email', subscriber.email],
+    ['Email verification', subscriber.emailVerified ? 'Verified' : 'Not verified'],
+    ['Subscription', subscriber.subscriptionStatus === 'active' ? 'Active Subscription' : subscriber.subscriptionStatus === 'expired' ? 'Subscription Expired' : 'Not Subscribed'],
+    ['Subscription price', '₱20.00 / 30 days'],
+    ['First subscription date', fmtDate(subscriber.firstSubscribedAt)],
+    ['Current subscription start date', fmtDate(subscriber.subscriptionStartedAt)],
+    ['Subscription expiration date', fmtDate(subscriber.subscriptionExpiresAt)],
+    ['Remaining days', String(subscriber.remainingDays || 0)],
+    ['Last successful payment date', fmtDate(subscriber.lastSuccessfulPaymentDate)],
+    ['Last payment amount', subscriber.lastPaymentAmount ? `₱${(subscriber.lastPaymentAmount / 100).toFixed(2)}` : '—'],
+    ['Payment reference', subscriber.lastPaymentReference || '—'],
+  ];
+  const statusList = $('#status-list');
+  statusList.replaceChildren();
+  for (const [label, value] of statusFields) {
+    const term = document.createElement('dt');
+    const description = document.createElement('dd');
+    term.textContent = label;
+    description.textContent = value;
+    statusList.append(term, description);
+  }
+
+  const payButton = $('#pay-button');
+  payButton.textContent = subscriber.subscriptionStatus === 'active'
+    ? 'Renew subscription for ₱20'
+    : subscriber.subscriptionStatus === 'expired' ? 'Renew for ₱20' : 'Subscribe for ₱20';
+  payButton.disabled = !subscriber.emailVerified;
+
+  const history = $('#history');
+  history.replaceChildren();
+  if (!data.transactions.length) {
+    history.textContent = 'No payments yet.';
+  } else {
+    for (const transaction of data.transactions) {
+      const entry = document.createElement('p');
+      const status = document.createElement('b');
+      const reference = document.createElement('small');
+      status.textContent = transaction.status;
+      entry.append(status, document.createTextNode(
+        ` · ₱${(transaction.amount / 100).toFixed(2)} · ${fmtDate(transaction.paidAt || transaction.createdAt)} · ${transaction.paymentMethod || 'QR Ph'}`
+      ));
+      reference.textContent = transaction.internalReference;
+      entry.append(document.createElement('br'), reference);
+      history.append(entry);
+    }
+  }
+}
+
+async function load() {
+  try {
+    const data = await request('/api/account/me');
+    renderDashboard(data);
+    return data;
+  } catch {
+    $('#guest').classList.remove('hidden');
+    $('#dashboard').classList.add('hidden');
+    return null;
+  }
+}
+
+async function refreshPaymentStatus() {
+  try {
+    const data = await request('/api/account/me');
+    renderDashboard(data);
+    const transaction = data.transactions[0];
+    if (transaction?.status === 'paid') {
+      $('#payment-status').textContent = 'Successful';
+      say('Payment verified. Your email-alert subscription is active.', true);
+      window.clearInterval(paymentRefreshTimer);
+      paymentRefreshTimer = null;
+    } else if (['failed', 'expired', 'cancelled', 'refunded'].includes(transaction?.status)) {
+      $('#payment-status').textContent = transaction.status[0].toUpperCase() + transaction.status.slice(1);
+      window.clearInterval(paymentRefreshTimer);
+      paymentRefreshTimer = null;
+    }
+  } catch {
+    say('Could not refresh payment status. Your payment will still be verified securely by PayMongo.');
+  }
+}
+
+$('#register-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const values = Object.fromEntries(new FormData(form));
+  try {
+    await request('/api/account/register', { method: 'POST', body: JSON.stringify(values) });
+    $('#login-form [name="email"]').value = String(values.email).trim().toLowerCase();
+    form.reset();
+    say('');
+    registrationSuccess.showModal();
+  } catch (error) {
+    say(error.message);
+  }
+});
+
+$('#registration-success-continue').addEventListener('click', () => {
+  registrationSuccess.close();
+  $('#login-form [name="password"]').focus();
+});
+
+$('#login-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  try {
+    await request('/api/account/login', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))) });
+    await load();
+    say('Signed in.', true);
+  } catch (error) {
+    say(error.message);
+  }
+});
+
+$('#logout').addEventListener('click', async () => {
+  try {
+    await request('/api/account/logout', { method: 'POST', body: '{}' });
+    await load();
+  } catch (error) {
+    say(error.message);
+  }
+});
+
+$('#forgot').addEventListener('click', async () => {
+  const email = prompt('Enter your account email address.');
+  if (!email) return;
+  try {
+    const data = await request('/api/account/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+    say(data.message, true);
+  } catch (error) {
+    say(error.message);
+  }
+});
+
+$('#pay-button').addEventListener('click', async () => {
+  const button = $('#pay-button');
+  button.disabled = true;
+  try {
+    const data = await request('/api/subscription/qrph', { method: 'POST', body: '{}' });
+    $('#qr-image').src = data.transaction.qrImageUrl;
+    $('#payment-status').textContent = 'Pending';
+    $('#payment-reference').textContent = `Reference: ${data.transaction.internalReference}`;
+    $('#qr-card').classList.remove('hidden');
+    say('Your QR Ph payment is pending until verified by PayMongo.', true);
+    window.clearInterval(paymentRefreshTimer);
+    paymentRefreshTimer = window.setInterval(refreshPaymentStatus, 5000);
+  } catch (error) {
+    say(error.message);
+  } finally {
+    window.setTimeout(() => { button.disabled = false; }, 1000);
+  }
+});
+
+$('#change-email-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  try {
+    const data = await request('/api/account/change-email', { method: 'POST', body: JSON.stringify(Object.fromEntries(new FormData(form))) });
+    say(data.message, true);
+    form.reset();
+  } catch (error) {
+    say(error.message);
+  }
+});
+
+const reset = new URLSearchParams(location.search).get('reset');
+if (reset) {
+  const password = prompt('Enter a new password (at least 10 characters).');
+  const confirmPassword = password && prompt('Confirm your new password.');
+  if (password && confirmPassword) {
+    request('/api/account/reset-password', { method: 'POST', body: JSON.stringify({ token: reset, password, confirmPassword }) })
+      .then(() => say('Password reset. You can now sign in.', true))
+      .catch((error) => say(error.message));
+  }
+}
+
 load();
