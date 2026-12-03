@@ -176,12 +176,13 @@ async function saveSubscriber(subscriber) {
 
 function isEligibleForEmailAlerts(subscriber, now = Date.now()) {
   const expiresAt = Number(subscriber?.subscription?.expiresAt) || 0;
+  const source = subscriber?.subscription?.source;
   return Boolean(
     subscriber?.confirmedAt
     && subscriber?.unsubscribeToken
     && !subscriber?.alertOptedOutAt
     && !subscriber?.deactivatedAt
-    && subscriber?.subscription?.source === 'PAYMONGO'
+    && ['PAYMONGO', 'ADMIN-GRANTED'].includes(source)
     && expiresAt > now
   );
 }
@@ -192,8 +193,9 @@ function publicSubscriber(subscriber, now = Date.now()) {
   const startedAt = Number(subscription.startedAt) || null;
   const firstSubscribedAt = Number(subscription.firstSubscribedAt) || null;
   const paid = subscription.source === 'PAYMONGO' || Number(subscription.lastPaidAt) > 0;
+  const activeSource = ['PAYMONGO', 'ADMIN-GRANTED'].includes(subscription.source);
   const active = Boolean(subscriber?.confirmedAt)
-    && subscription.source === 'PAYMONGO'
+    && activeSource
     && !subscriber?.deactivatedAt
     && expiresAt !== null
     && expiresAt > now;
@@ -214,6 +216,7 @@ function publicSubscriber(subscriber, now = Date.now()) {
     lastSuccessfulPaymentDate: Number(subscription.lastPaidAt) || null,
     remainingDays: active ? Math.max(0, Math.ceil((expiresAt - now) / (24 * 60 * 60 * 1000))) : 0,
     subscriptionSource: subscription.source || null,
+    accessReference: subscription.accessReference || null,
     alertEligible: active && isEligibleForEmailAlerts(subscriber, now),
   };
 }
@@ -287,6 +290,7 @@ async function listSubscribersForAdmin() {
       return {
         email: item.email,
         status: item.confirmedAt ? 'Confirmed' : 'Pending confirmation',
+        hasAccount: Boolean(item.passwordHash),
         createdAt: createdAt != null && Number.isFinite(Number(createdAt)) ? Number(createdAt) : null,
       };
     })

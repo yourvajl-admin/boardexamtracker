@@ -47,6 +47,7 @@ function renderDashboard(data) {
     ['Registered email', subscriber.email],
     ['Email verification', subscriber.emailVerified ? 'Verified' : 'Not verified'],
     ['Subscription', subscriber.subscriptionStatus === 'active' ? 'Active Subscription' : subscriber.subscriptionStatus === 'expired' ? 'Subscription Expired' : 'Not Subscribed'],
+    ['Access type', subscriber.subscriptionSource === 'ADMIN-GRANTED' ? 'Admin-granted access' : subscriber.subscriptionSource === 'PAYMONGO' ? 'Paid subscription' : '—'],
     ['Subscription price', '₱20.00 / 30 days'],
     ['First subscription date', fmtDate(subscriber.firstSubscribedAt)],
     ['Current subscription start date', fmtDate(subscriber.subscriptionStartedAt)],
@@ -81,9 +82,10 @@ function renderDashboard(data) {
       const entry = document.createElement('p');
       const status = document.createElement('b');
       const reference = document.createElement('small');
-      status.textContent = transaction.status;
+      const amount = transaction.status === 'admin-granted' ? 'Admin grant' : `₱${(transaction.amount / 100).toFixed(2)}`;
+      status.textContent = transaction.status === 'admin-granted' ? 'Admin granted access' : transaction.status;
       entry.append(status, document.createTextNode(
-        ` · ₱${(transaction.amount / 100).toFixed(2)} · ${fmtDate(transaction.paidAt || transaction.createdAt)} · ${transaction.paymentMethod || 'QR Ph'}`
+        ` · ${amount} · ${fmtDate(transaction.paidAt || transaction.createdAt)} · ${transaction.paymentMethod || 'QR Ph'}`
       ));
       reference.textContent = transaction.internalReference;
       entry.append(document.createElement('br'), reference);

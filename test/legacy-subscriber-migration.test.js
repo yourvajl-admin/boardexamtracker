@@ -114,7 +114,7 @@ test('admin subscriber records include creation time without exposing private to
     return new Response(JSON.stringify({
       result: [
         'new@example.com',
-        JSON.stringify({ ...makeSubscriber('new@example.com'), createdAt: 1_800_000_000_000 }),
+        JSON.stringify({ ...makeSubscriber('new@example.com'), passwordHash: 'private-hash', createdAt: 1_800_000_000_000 }),
         'old@example.com',
         JSON.stringify({ ...makeSubscriber('old@example.com', { confirmedAt: null }), createdAt: 1_700_000_000_000 }),
       ],
@@ -123,7 +123,7 @@ test('admin subscriber records include creation time without exposing private to
 
   const subscribers = await listSubscribersForAdmin();
   assert.deepEqual(subscribers, [
-    { email: 'new@example.com', status: 'Confirmed', createdAt: 1_800_000_000_000 },
-    { email: 'old@example.com', status: 'Pending confirmation', createdAt: 1_700_000_000_000 },
+    { email: 'new@example.com', status: 'Confirmed', hasAccount: true, createdAt: 1_800_000_000_000 },
+    { email: 'old@example.com', status: 'Pending confirmation', hasAccount: false, createdAt: 1_700_000_000_000 },
   ]);
 });

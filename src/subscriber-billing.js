@@ -139,6 +139,48 @@ async function applyVerifiedPayment(transaction, intent) {
   return { transaction, subscriber, alreadyProcessed: false };
 }
 
+async function grantSubscription(subscriber) {
+  if (!subscriber?.id || !subscriber?.email || !subscriber.confirmedAt || !subscriber.unsubscribeToken || !subscriber.passwordHash) {
+    throw new Error('A confirmed subscriber account is required.');
+  }
+  if (subscriber.deactivatedAt || subscriber.alertOptedOutAt) {
+    throw new Error('This account is deactivated or opted out of email alerts.');
+  }
+  const now = Date.now();
+  const previousExpiresAt = Number(subscriber.subscription?.expiresAt) || 0;
+  const startsAt = previousExpiresAt > now ? previousExpiresAt : now;
+  const expiresAt = startsAt + PERIOD_DAYS * 24 * 60 * 60 * 1000;
+  subscriber.subscription = {
+    ...(subscriber.subscription || {}),
+    status: 'active',
+    firstSubscribedAt: Number(subscriber.subscription?.firstSubscribedAt) || now,
+    startedAt: startsAt,
+    expiresAt,
+    source: 'ADMIN-GRANTED',
+    accessReference: 'ADMIN GRANTED ACCESS',
+  };
+  await saveSubscriber(subscriber);
+
+  const transaction = {
+    id: crypto.randomUUID(),
+    subscriberId: subscriber.id,
+    subscriberEmail: subscriber.email,
+    amount: 0,
+    currency: CURRENCY,
+    paymentMethod: 'Admin grant',
+    internalReference: 'ADMIN GRANTED ACCESS',
+    status: 'admin-granted',
+    createdAt: now,
+    updatedAt: now,
+    paidAt: null,
+    subscriptionStartAt: startsAt,
+    subscriptionExpiresAt: expiresAt,
+    source: 'ADMIN-GRANTED',
+  };
+  await saveTransaction(transaction);
+  return { transaction, subscriber };
+}
+
 async function updateTransactionStatus(paymentIntentId, status) {
   const transaction = await getTransactionByPaymentIntent(paymentIntentId);
   if (!transaction || transaction.status === 'paid') return transaction;
@@ -196,12 +238,13 @@ async function getSubscriberDashboard(email) {
   if (!subscriber) return null;
   const transactions = (await listTransactions()).filter((transaction) => transaction.subscriberEmail === subscriber.email);
   const lastPaid = transactions.find((transaction) => transaction.status === 'paid');
+  const lastAccess = transactions.find((transaction) => ['paid', 'admin-granted'].includes(transaction.status));
   const pending = await findOpenPendingTransaction(subscriber.email);
   const dashboard = publicSubscriber(subscriber);
   dashboard.lastSuccessfulPaymentDate = lastPaid?.paidAt || dashboard.lastSuccessfulPaymentDate;
-  dashboard.lastPaymentAmount = lastPaid?.amount || null;
-  dashboard.lastPaymentReference = lastPaid?.internalReference || null;
-  dashboard.lastPaymentMethod = lastPaid?.paymentMethod || null;
+  dashboard.lastPaymentAmount = lastAccess?.amount ?? lastPaid?.amount ?? null;
+  dashboard.lastPaymentReference = lastAccess?.internalReference || null;
+  dashboard.lastPaymentMethod = lastAccess?.paymentMethod || null;
   return {
     subscriber: dashboard,
     transactions,
@@ -222,12 +265,14 @@ async function getAdminSubscriptionOverview() {
   const projected = subscribers.map((subscriber) => {
     const publicRecord = publicSubscriber(subscriber, now);
     const paid = transactions.find((transaction) => transaction.subscriberEmail === subscriber.email && transaction.status === 'paid');
+    const lastAccess = transactions.find((transaction) => transaction.subscriberEmail === subscriber.email
+      && ['paid', 'admin-granted'].includes(transaction.status));
     return {
       ...publicRecord,
       lastSuccessfulPaymentDate: paid?.paidAt || publicRecord.lastSuccessfulPaymentDate,
-      lastPaymentAmount: paid?.amount || null,
-      lastPaymentReference: paid?.internalReference || null,
-      lastPaymentMethod: paid?.paymentMethod || null,
+      lastPaymentAmount: lastAccess?.amount ?? paid?.amount ?? null,
+      lastPaymentReference: lastAccess?.internalReference || null,
+      lastPaymentMethod: lastAccess?.paymentMethod || null,
     };
   });
   const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).getTime();
@@ -236,7 +281,8 @@ async function getAdminSubscriptionOverview() {
       totalRegisteredUsers: projected.length,
       freeUsers: projected.filter((item) => item.subscriptionStatus === 'free').length,
       paidSubscribers: projected.filter((item) => item.paid).length,
-      activePaidSubscribers: projected.filter((item) => item.subscriptionStatus === 'active').length,
+      activePaidSubscribers: projected.filter((item) => item.subscriptionStatus === 'active' && item.subscriptionSource === 'PAYMONGO').length,
+      activeAdminGrantedAccounts: projected.filter((item) => item.subscriptionStatus === 'active' && item.subscriptionSource === 'ADMIN-GRANTED').length,
       expiredSubscribers: projected.filter((item) => item.subscriptionStatus === 'expired').length,
       newSubscribersThisMonth: projected.filter((item) => item.accountCreatedAt && item.accountCreatedAt >= monthStart).length,
     },
@@ -251,6 +297,7 @@ module.exports = {
   PERIOD_DAYS,
   PAYMENT_METHOD,
   applyVerifiedPayment,
+  grantSubscription,
   attachPaymentIntent,
   createPendingTransaction,
   getTransaction,

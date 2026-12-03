@@ -10,10 +10,13 @@ const eligibleSubscriber = {
   subscription: { source: 'PAYMONGO', expiresAt: now + 30_000 },
 };
 
-test('only confirmed, active PayMongo-paid accounts can receive email alerts', () => {
+test('only confirmed, active paid or admin-granted accounts can receive email alerts', () => {
   assert.equal(isEligibleForEmailAlerts(eligibleSubscriber, now), true);
   assert.equal(isEligibleForEmailAlerts({ ...eligibleSubscriber, subscription: { expiresAt: now + 30_000 } }, now), false);
-  assert.equal(isEligibleForEmailAlerts({ ...eligibleSubscriber, subscription: { source: 'ADMIN-GRANTED', expiresAt: now + 30_000 } }, now), false);
+  assert.equal(isEligibleForEmailAlerts({
+    ...eligibleSubscriber,
+    subscription: { source: 'ADMIN-GRANTED', expiresAt: now + 30_000 },
+  }, now), true);
   assert.equal(isEligibleForEmailAlerts({ ...eligibleSubscriber, subscription: { source: 'PAYMONGO', expiresAt: now } }, now), false);
   assert.equal(isEligibleForEmailAlerts({ ...eligibleSubscriber, confirmedAt: null }, now), false);
   assert.equal(isEligibleForEmailAlerts({ ...eligibleSubscriber, alertOptedOutAt: now }, now), false);
@@ -25,11 +28,12 @@ test('public subscriber marks payment status separately from active email eligib
   assert.equal(paid.subscriptionStatus, 'active');
   assert.equal(paid.alertEligible, true);
 
-  const manuallyGranted = publicSubscriber({
+  const adminGranted = publicSubscriber({
     ...eligibleSubscriber,
-    subscription: { source: 'ADMIN-GRANTED', expiresAt: now + 30_000 },
+    subscription: { source: 'ADMIN-GRANTED', expiresAt: now + 30_000, accessReference: 'ADMIN GRANTED ACCESS' },
   }, now);
-  assert.equal(manuallyGranted.paid, false);
-  assert.equal(manuallyGranted.subscriptionStatus, 'free');
-  assert.equal(manuallyGranted.alertEligible, false);
+  assert.equal(adminGranted.paid, false);
+  assert.equal(adminGranted.subscriptionStatus, 'active');
+  assert.equal(adminGranted.alertEligible, true);
+  assert.equal(adminGranted.accessReference, 'ADMIN GRANTED ACCESS');
 });

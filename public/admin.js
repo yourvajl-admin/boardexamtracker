@@ -5,6 +5,10 @@ const dashboardStatus = document.querySelector('#dashboard-status');
 const subscriberRows = document.querySelector('#subscriber-rows');
 const subscriberEmpty = document.querySelector('#subscriber-empty');
 const searchInput = document.querySelector('#subscriber-search');
+const subscriberGrantForm = document.querySelector('#subscriber-grant-form');
+const subscriberGrantEmail = document.querySelector('#subscriber-grant-email');
+const subscriberGrantSubmit = document.querySelector('#subscriber-grant-submit');
+const subscriberGrantStatus = document.querySelector('#subscriber-grant-status');
 const subscriberSort = document.querySelector('#subscriber-sort');
 const subscriberPagination = document.querySelector('#subscriber-pagination');
 const themeToggle = document.querySelector('#theme-toggle');
@@ -90,15 +94,22 @@ function renderSubscribers() {
     const button = document.createElement('button');
     emailCell.textContent = subscriber.email;
     statusCell.textContent = `${subscriber.status}${subscriber.subscriptionStatus ? ` · ${subscriber.subscriptionStatus}` : ''}${subscriber.subscriptionExpiresAt ? ` · expires ${new Date(subscriber.subscriptionExpiresAt).toLocaleDateString('en-PH', { timeZone: 'Asia/Manila' })}` : ''}`;
-    const paidBadge = document.createElement('span');
-    paidBadge.className = `paid-badge ${subscriber.paid ? 'is-paid' : ''}`;
-    paidBadge.textContent = subscriber.paid ? 'Paid' : 'Unpaid';
-    statusCell.append(paidBadge);
+    const accessBadge = document.createElement('span');
+    const adminGranted = subscriber.subscriptionSource === 'ADMIN-GRANTED';
+    accessBadge.className = `paid-badge ${adminGranted ? 'is-granted' : subscriber.paid ? 'is-paid' : ''}`;
+    accessBadge.textContent = adminGranted ? 'Admin grant' : subscriber.paid ? 'Paid' : 'Unpaid';
+    statusCell.append(accessBadge);
+    if (adminGranted) {
+      const accessReference = document.createElement('small');
+      accessReference.className = 'subscriber-reference';
+      accessReference.textContent = `Reference: ${subscriber.lastPaymentReference || 'ADMIN GRANTED ACCESS'}`;
+      statusCell.append(accessReference);
+    }
     resendButton.className = 'resend-button';
     resendButton.type = 'button';
     resendButton.textContent = 'Resend alert';
     resendButton.disabled = subscriber.alertEligible !== true;
-    resendButton.title = resendButton.disabled ? 'Only confirmed accounts with an active paid subscription can receive alerts.' : `Send the latest result alert to ${subscriber.email}`;
+    resendButton.title = resendButton.disabled ? 'Only confirmed accounts with active paid or admin-granted access can receive alerts.' : `Send the latest result alert to ${subscriber.email}`;
     resendButton.setAttribute('aria-label', `Resend latest result alert to ${subscriber.email}`);
     resendButton.addEventListener('click', () => resendSubscriberAlert(subscriber.email, resendButton));
     button.className = 'unsubscribe-button';
@@ -158,6 +169,17 @@ function renderSubscriberPagination(pageCount) {
     }
   }
   addPageButton('Next', subscriberPage + 1, { disabled: subscriberPage === pageCount });
+}
+
+function renderSubscriberAccountOptions() {
+  const options = subscribers
+    .filter((subscriber) => subscriber.hasAccount && subscriber.status === 'Confirmed')
+    .map((subscriber) => {
+      const option = document.createElement('option');
+      option.value = subscriber.email;
+      return option;
+    });
+  document.querySelector('#subscriber-account-emails').replaceChildren(...options);
 }
 
 async function resendSubscriberAlert(email, button) {
@@ -466,6 +488,7 @@ async function loadSubscribers() {
   ]);
   const subscriptionByEmail = new Map((subscriptionData.subscribers || []).map((item) => [item.email, item]));
   subscribers = data.subscribers.map((item) => ({ ...item, ...(subscriptionByEmail.get(item.email) || {}) }));
+  renderSubscriberAccountOptions();
   renderSubscribers();
   return data;
 }
@@ -488,7 +511,7 @@ async function loadDashboard() {
     } else if (data.migration?.imported > 0) {
       setDashboardStatus(`Restored ${data.migration.imported} subscriber${data.migration.imported === 1 ? '' : 's'} from the previous Redis database. The original records were kept, and no emails were sent.`, 'good');
     } else {
-      setDashboardStatus('Paid status is automatic after verified payment. Only active paid accounts receive email alerts.', 'good');
+      setDashboardStatus('Paid status is automatic after verified payment. Active paid and admin-granted accounts receive email alerts.', 'good');
     }
     await loadAdsControl();
     await refreshViewerCount();
@@ -540,6 +563,34 @@ loginForm.addEventListener('submit', async (event) => {
 searchInput.addEventListener('input', () => {
   subscriberPage = 1;
   renderSubscribers();
+});
+
+subscriberGrantForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const email = subscriberGrantEmail.value.trim().toLowerCase();
+  if (!email) return;
+  if (!window.confirm(`Grant 30 days of email-alert access to ${email}?`)) return;
+  subscriberGrantSubmit.disabled = true;
+  subscriberGrantStatus.textContent = '';
+  subscriberGrantStatus.className = 'status';
+  try {
+    const data = await request('/api/admin/subscribers/grant-access', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    subscriberGrantForm.reset();
+    const expiration = new Date(data.subscriber.subscriptionExpiresAt).toLocaleDateString('en-PH', { timeZone: 'Asia/Manila' });
+    subscriberGrantStatus.textContent = `30 days granted to ${email}. Access expires ${expiration}. Reference: ADMIN GRANTED ACCESS.`;
+    subscriberGrantStatus.className = 'status good';
+    setDashboardStatus(`Email-alert access granted to ${email} for 30 days.`, 'good');
+    await refreshSubscriberList();
+  } catch (error) {
+    subscriberGrantStatus.textContent = error.message;
+    subscriberGrantStatus.className = 'status bad';
+  } finally {
+    subscriberGrantSubmit.disabled = false;
+  }
 });
 subscriberSort.addEventListener('change', () => {
   subscriberPage = 1;

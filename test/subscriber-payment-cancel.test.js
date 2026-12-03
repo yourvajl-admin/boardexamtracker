@@ -2,12 +2,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { createSession } = require('../src/subscriber-auth');
+const { createSession: createAdminSession } = require('../src/admin-auth');
 
 const redisUrl = 'https://mock-upstash-cancel.invalid';
 const sessionSecret = 'test-subscriber-session-secret-with-more-than-thirty-two-characters';
 process.env.UPSTASH_REDIS_REST_URL = redisUrl;
 process.env.UPSTASH_REDIS_REST_TOKEN = 'test-only-token';
 process.env.SUBSCRIBER_SESSION_SECRET = sessionSecret;
+process.env.ADMIN_USERNAME = 'test-admin';
+process.env.ADMIN_PASSWORD = 'test-admin-password';
+process.env.ADMIN_SESSION_SECRET = 'test-admin-session-secret-with-more-than-thirty-two-characters';
 process.env.PAYMONGO_SECRET_KEY = 'sk_test_payment-cancel';
 process.env.PAYMONGO_WEBHOOK_SECRET = 'whsk_test_payment-cancel';
 
@@ -101,6 +105,21 @@ function request(path, { cookie, method = 'POST', body = '{}', contentType = 'ap
 
 const subscriber = { id: 'subscriber-1', email: 'paid@example.com', confirmedAt: Date.now(), unsubscribeToken: 'unsubscribe-token' };
 const otherSubscriber = { id: 'subscriber-2', email: 'other@example.com', confirmedAt: Date.now(), unsubscribeToken: 'other-token' };
+const grantSubscriber = {
+  id: 'subscriber-grant',
+  email: 'grant@example.com',
+  fullName: 'Grant Test',
+  confirmedAt: Date.now(),
+  unsubscribeToken: 'grant-unsubscribe-token',
+  passwordHash: 'test-password-hash',
+};
+const pendingGrantSubscriber = {
+  id: 'subscriber-pending-grant',
+  email: 'unconfirmed-grant@example.com',
+  confirmedAt: null,
+  unsubscribeToken: 'unconfirmed-grant-token',
+  passwordHash: 'test-password-hash',
+};
 const transactionId = '11111111-2222-4333-8444-555555555555';
 const paymentIntentId = 'pi_pending_test';
 const failedCancellationId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
@@ -110,6 +129,8 @@ const paymentIntentKey = `boardexamtracker:subscription:payment-intent:v1:${paym
 
 hashFor('boardexamtracker:subscribers').set(subscriber.email, JSON.stringify(subscriber));
 hashFor('boardexamtracker:subscribers').set(otherSubscriber.email, JSON.stringify(otherSubscriber));
+hashFor('boardexamtracker:subscribers').set(grantSubscriber.email, JSON.stringify(grantSubscriber));
+hashFor('boardexamtracker:subscribers').set(pendingGrantSubscriber.email, JSON.stringify(pendingGrantSubscriber));
 hashFor(transactionKey).set(transactionId, JSON.stringify({
   id: transactionId,
   subscriberId: subscriber.id,
@@ -209,8 +230,51 @@ test('email confirmation directs users to subscribe and pay before receiving ale
   });
   assert.equal(result.status, 200);
   assert.match(result.data, /Email address confirmed/);
-  assert.match(result.data, /You may now sign in, subscribe for PHP 20 per 30 days, and pay to receive email alerts/);
+  assert.match(result.data, /You may now sign in and subscribe for PHP 20 per 30 days/);
+  assert.match(result.data, /active paid subscription or admin-granted access/);
   assert.match(result.data, /href="\/alerts"/);
   assert.match(result.data, /Sign in and subscribe/);
   assert.doesNotMatch(result.data, /You will receive an email when new PRC exam results are found/);
+});
+
+test('admin grants 30 days of alert access and records the access reference', async () => {
+  const adminCookie = `bet_admin_session=${createAdminSession('test-admin', process.env.ADMIN_SESSION_SECRET)}`;
+  const subscriberCookie = `bet_subscriber_session=${createSession(grantSubscriber, sessionSecret)}`;
+  const unauthorized = await request('/api/admin/subscribers/grant-access', {
+    body: JSON.stringify({ email: grantSubscriber.email }),
+  });
+  assert.equal(unauthorized.status, 401);
+
+  const unconfirmed = await request('/api/admin/subscribers/grant-access', {
+    cookie: adminCookie,
+    body: JSON.stringify({ email: pendingGrantSubscriber.email }),
+  });
+  assert.equal(unconfirmed.status, 409);
+
+  const granted = await request('/api/admin/subscribers/grant-access', {
+    cookie: adminCookie,
+    body: JSON.stringify({ email: grantSubscriber.email }),
+  });
+  assert.equal(granted.status, 200);
+  assert.equal(granted.data.subscriber.subscriptionStatus, 'active');
+  assert.equal(granted.data.subscriber.alertEligible, true);
+  assert.equal(granted.data.subscriber.paid, false);
+  assert.equal(granted.data.transaction.internalReference, 'ADMIN GRANTED ACCESS');
+  assert.equal(granted.data.transaction.amount, 0);
+  assert.ok(Math.abs(granted.data.subscriber.subscriptionExpiresAt - Date.now() - 30 * 24 * 60 * 60 * 1000) < 5000);
+
+  const dashboard = await request('/api/account/me', { method: 'GET', cookie: subscriberCookie });
+  assert.equal(dashboard.status, 200);
+  assert.equal(dashboard.data.subscriber.subscriptionStatus, 'active');
+  assert.equal(dashboard.data.subscriber.subscriptionSource, 'ADMIN-GRANTED');
+  assert.equal(dashboard.data.subscriber.lastPaymentReference, 'ADMIN GRANTED ACCESS');
+  assert.equal(dashboard.data.transactions[0].status, 'admin-granted');
+  assert.equal(dashboard.data.transactions[0].internalReference, 'ADMIN GRANTED ACCESS');
+
+  const adminOverview = await request('/api/admin/subscriptions', { method: 'GET', cookie: adminCookie });
+  const adminSubscriber = adminOverview.data.subscribers.find((item) => item.email === grantSubscriber.email);
+  assert.equal(adminSubscriber.subscriptionStatus, 'active');
+  assert.equal(adminSubscriber.alertEligible, true);
+  assert.equal(adminSubscriber.paid, false);
+  assert.equal(adminSubscriber.lastPaymentReference, 'ADMIN GRANTED ACCESS');
 });

@@ -34,7 +34,7 @@ const {
 } = require('./subscriptions');
 const { config: subscriberAuthConfig, hashPassword, verifyPassword, createSession: createSubscriberSession, readSession: readSubscriberSession, setSessionCookie: setSubscriberSessionCookie, clearSessionCookie: clearSubscriberSessionCookie } = require('./subscriber-auth');
 const { config: paymongoConfig, createQrPhPayment, retrievePaymentIntent, cancelPaymentIntent, verifyWebhook, extractPaymentIntentId } = require('./paymongo');
-const { PRICE_CENTAVOS, CURRENCY, attachPaymentIntent, applyVerifiedPayment, createPendingTransaction, findOpenPendingTransaction, getAdminSubscriptionOverview, getSubscriberDashboard, getTransaction, getTransactionByPaymentIntent, recordWebhookEvent, toSafeTransaction, updateTransactionStatus, webhookAlreadyHandled, acquirePaymentLock, releasePaymentLock } = require('./subscriber-billing');
+const { PRICE_CENTAVOS, CURRENCY, attachPaymentIntent, applyVerifiedPayment, createPendingTransaction, findOpenPendingTransaction, getAdminSubscriptionOverview, getSubscriberDashboard, getTransaction, getTransactionByPaymentIntent, grantSubscription, recordWebhookEvent, toSafeTransaction, updateTransactionStatus, webhookAlreadyHandled, acquirePaymentLock, releasePaymentLock } = require('./subscriber-billing');
 
 const app = express();
 const port = Number(process.env.PORT) || 3000;
@@ -639,8 +639,8 @@ function confirmationMessage(token) {
   const confirmationUrl = `${publicBaseUrl()}/api/email/confirm?token=${encodeURIComponent(token)}`;
   return {
     subject: 'Verify your BoardExamTracker account email',
-    html: `<p>Verify your email address to continue.</p><p>After confirming, sign in to your account, subscribe for PHP 20 per 30 days, and complete payment. Email alerts are sent only while your paid subscription is active.</p><p><a href="${escapeEmailHtml(confirmationUrl)}">Verify email address</a></p>`,
-    text: `Verify your BoardExamTracker email address: ${confirmationUrl}\n\nAfter confirming, sign in to your account, subscribe for PHP 20 per 30 days, and complete payment. Email alerts are sent only while your paid subscription is active.`,
+    html: `<p>Verify your email address to continue.</p><p>After confirming, sign in to your account and subscribe for PHP 20 per 30 days. Email alerts are sent only while your account has an active paid subscription or admin-granted access.</p><p><a href="${escapeEmailHtml(confirmationUrl)}">Verify email address</a></p>`,
+    text: `Verify your BoardExamTracker email address: ${confirmationUrl}\n\nAfter confirming, sign in to your account and subscribe for PHP 20 per 30 days. Email alerts are sent only while your account has an active paid subscription or admin-granted access.`,
   };
 }
 
@@ -918,6 +918,27 @@ app.get('/api/admin/subscribers', requireAdmin, async (_req, res) => {
 app.get('/api/admin/subscriptions', requireAdmin, async (_req, res) => {
   try { return res.json(await getAdminSubscriptionOverview()); }
   catch (error) { console.error('Could not load subscription management:', error.message); return res.status(503).json({ error: 'Subscription storage is unavailable.' }); }
+});
+app.post('/api/admin/subscribers/grant-access', requireAdmin, async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!validEmail(email)) return res.status(400).json({ error: 'Enter a valid user email address.' });
+  try {
+    const subscriber = await findSubscriberByEmail(email);
+    if (!subscriber?.passwordHash) return res.status(404).json({ error: 'No user account was found for this email.' });
+    if (!subscriber.confirmedAt) return res.status(409).json({ error: 'The user must confirm their email address before access can be granted.' });
+    if (!subscriber.unsubscribeToken) return res.status(409).json({ error: 'This account is not registered for email alerts.' });
+    if (subscriber.deactivatedAt || subscriber.alertOptedOutAt) {
+      return res.status(409).json({ error: 'This account is deactivated or opted out of email alerts.' });
+    }
+    const result = await grantSubscription(subscriber);
+    return res.json({
+      subscriber: publicSubscriber(result.subscriber),
+      transaction: toSafeTransaction(result.transaction),
+    });
+  } catch (error) {
+    console.error('Could not grant subscriber access:', error.message);
+    return res.status(503).json({ error: 'Could not grant access. Check subscriber storage and try again.' });
+  }
 });
 app.post('/api/admin/subscriptions/expire-check', requireAdmin, async (_req, res) => {
   try { return res.json(await expireSubscriptions()); }
@@ -1848,14 +1869,14 @@ app.post('/api/notifications/subscribe', async (req, res) => {
       return res.status(503).json({ error: 'Email alerts require Upstash Redis REST credentials for subscriber storage.' });
     }
     const subscription = await addPendingSubscriber(email);
-    if (subscription.status === 'subscribed') return res.json({ message: 'This email is already verified. Subscribe and complete payment at /alerts to receive email alerts.' });
+    if (subscription.status === 'subscribed') return res.json({ message: 'This email is already verified. Subscribe and complete payment at /alerts, or contact the administrator about access, to receive email alerts.' });
     if (subscription.status === 'pending') return res.json({ message: 'Check your inbox for the confirmation email.' });
     const confirmationUrl = `${publicBaseUrl()}/api/email/confirm?token=${encodeURIComponent(subscription.token)}`;
     await sendEmail({
       to: email,
       subject: 'Confirm your BoardExamTracker email alerts',
-      html: `<div style="font-family:Arial,sans-serif;color:#172b46;line-height:1.6"><h1 style="font-size:22px">Confirm your email address</h1><p>After confirming, subscribe for PHP 20 per 30 days and complete payment to receive email alerts. Alerts are sent only while your paid subscription is active.</p><p><a href="${escapeEmailHtml(confirmationUrl)}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#2563a9;color:white;text-decoration:none;font-weight:bold">Confirm email address</a></p><p>If you did not request this, you can ignore this email.</p></div>`,
-      text: `Confirm your BoardExamTracker email address: ${confirmationUrl}\n\nAfter confirming, subscribe for PHP 20 per 30 days and complete payment to receive email alerts. Alerts are sent only while your paid subscription is active.\n\nIf you did not request this, ignore this email.`,
+      html: `<div style="font-family:Arial,sans-serif;color:#172b46;line-height:1.6"><h1 style="font-size:22px">Confirm your email address</h1><p>After confirming, subscribe for PHP 20 per 30 days and complete payment to receive email alerts. Alerts are sent only while your account has an active paid subscription or admin-granted access.</p><p><a href="${escapeEmailHtml(confirmationUrl)}" style="display:inline-block;padding:12px 18px;border-radius:8px;background:#2563a9;color:white;text-decoration:none;font-weight:bold">Confirm email address</a></p><p>If you did not request this, you can ignore this email.</p></div>`,
+      text: `Confirm your BoardExamTracker email address: ${confirmationUrl}\n\nAfter confirming, subscribe for PHP 20 per 30 days and complete payment to receive email alerts. Alerts are sent only while your account has an active paid subscription or admin-granted access.\n\nIf you did not request this, ignore this email.`,
     });
     await markConfirmationSent(subscription.token);
     return res.json({ message: 'Check your inbox to verify your email. Then subscribe and pay to activate email alerts.' });
@@ -1868,7 +1889,7 @@ app.post('/api/notifications/subscribe', async (req, res) => {
 app.get('/api/email/confirm', (req, res) => {
   const token = String(req.query.token || '');
   if (!/^[a-f0-9]{64}$/.test(token)) return emailResultPage(res, 'Invalid confirmation link', 'This email confirmation link is not valid.', false);
-  res.type('html').send(emailActionPage('Confirm your email address', 'After confirming, sign in, subscribe for PHP 20 per 30 days, and complete payment to receive email alerts. Alerts are sent only while your paid subscription is active.', token, '/api/email/confirm', 'Confirm email address'));
+  res.type('html').send(emailActionPage('Confirm your email address', 'After confirming, sign in and subscribe for PHP 20 per 30 days. Email alerts are sent only while your account has an active paid subscription or admin-granted access.', token, '/api/email/confirm', 'Confirm email address'));
 });
 
 app.post('/api/email/confirm', express.urlencoded({ extended: false, limit: '2kb' }), async (req, res) => {
@@ -1877,7 +1898,7 @@ app.post('/api/email/confirm', express.urlencoded({ extended: false, limit: '2kb
   emailResultPage(
     res,
     confirmed ? 'Email address confirmed' : 'Confirmation link expired',
-    confirmed ? 'Your email is verified. You may now sign in, subscribe for PHP 20 per 30 days, and pay to receive email alerts. Alerts are sent only while your paid subscription is active.' : 'Request a new confirmation email from the signup form and try again.',
+    confirmed ? 'Your email is verified. You may now sign in and subscribe for PHP 20 per 30 days. Email alerts are sent only while your account has an active paid subscription or admin-granted access.' : 'Request a new confirmation email from the signup form and try again.',
     confirmed,
     confirmed ? { href: '/alerts', label: 'Sign in and subscribe' } : null,
   );
