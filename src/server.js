@@ -1564,26 +1564,36 @@ function svgTextLines(lines, { x, y, size, lineHeight, color, weight = 400 }) {
 }
 
 function createResultCardSvg(item) {
-  const title = wrapSvgText(item.title || 'Board Exam Result', 56, 3);
-  const summary = wrapSvgText(item.description || `The ${item.category || 'professional licensure'} examination result is available. Open the result page to review the files linked by its announcement.`, 94, 2);
+  const title = wrapSvgText(item.title || 'Board Exam Result', 47, 3);
   let date = 'See result page for release date';
   if (item.date && /^\d{4}-\d{2}-\d{2}$/.test(item.date)) {
     date = `Released ${new Intl.DateTimeFormat('en-PH', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(`${item.date}T00:00:00Z`))}`;
   }
-  const category = String(item.category || 'Board Exam Result').slice(0, 52).toUpperCase();
-  const tagWidth = Math.min(610, Math.max(245, category.length * 10 + 40));
+  const category = String(item.category || 'Board Exam Result').slice(0, 52);
+  const tagWidth = Math.min(610, Math.max(245, category.length * 12 + 40));
   return `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
-    <rect width="1200" height="630" fill="#101b2c"/>
-    <circle cx="1080" cy="80" r="120" fill="#173452" opacity=".55"/><circle cx="1110" cy="40" r="42" fill="#1d4365" opacity=".5"/>
-    <rect x="64" y="48" width="48" height="48" rx="14" fill="#1d4365"/><path d="m77 72 9 9 16-19" fill="none" stroke="#78d6b5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
-    ${svgText('BoardExamTracker', { x: 128, y: 81, size: 27, color: '#ffffff', weight: 700 })}
-    <rect x="835" y="54" width="301" height="38" rx="19" fill="#153b38"/><circle cx="859" cy="73" r="5" fill="#77d9b8"/>${svgText('PHILIPPINE BOARD EXAM RESULT', { x: 875, y: 79, size: 14, color: '#83e0c2', weight: 700, letterSpacing: 1.2 })}
-    ${svgText('BOARD EXAM RESULT', { x: 64, y: 151, size: 16, color: '#73b6ee', weight: 700, letterSpacing: 4 })}
-    <rect x="64" y="174" width="${tagWidth}" height="39" rx="8" fill="#203e5b"/>${svgText(category, { x: 80, y: 200, size: 15, color: '#bfddfa', weight: 700, letterSpacing: 1 })}
-    ${svgTextLines(title, { x: 64, y: 278, size: 38, lineHeight: 46, color: '#edf3fb', weight: 700 })}
-    ${svgText(date, { x: 64, y: 444, size: 19, color: '#9eb0c6', weight: 700 })}
-    ${svgTextLines(summary, { x: 64, y: 496, size: 22, lineHeight: 30, color: '#d1dce9' })}
-    <rect x="64" y="559" width="1072" height="42" rx="11" fill="#153a35"/><circle cx="85" cy="580" r="8" fill="#63cfaa"/>${svgText('Independent results guide · Source: PRC.gov.ph', { x: 104, y: 586, size: 15, color: '#c8e7dd' })}${svgText('boardexamtracker.com', { x: 958, y: 586, size: 15, color: '#c8e7dd' })}
+    <defs>
+      <linearGradient id="background" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#124b87"/><stop offset=".52" stop-color="#0d3767"/><stop offset="1" stop-color="#082747"/></linearGradient>
+      <linearGradient id="logo-tile" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#2b5b91"/><stop offset="1" stop-color="#183b65"/></linearGradient>
+    </defs>
+    <rect width="1200" height="630" fill="url(#background)"/>
+    <path d="M903 262h183l74 74v228a28 28 0 0 1-28 28H903a28 28 0 0 1-28-28V290a28 28 0 0 1 28-28Z" fill="#d7eaff" opacity=".075"/>
+    <path d="M1086 264v59a14 14 0 0 0 14 14h59" fill="none" stroke="#d7eaff" stroke-opacity=".04" stroke-width="12"/>
+    <path d="m940 420 41 41 88-89M968 510l41 41 115-115" fill="none" stroke="#06294d" stroke-opacity=".48" stroke-width="35" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="64" y="48" width="54" height="54" rx="16" fill="url(#logo-tile)"/>
+    <rect x="64.75" y="48.75" width="52.5" height="52.5" rx="15.25" fill="none" stroke="#fff" stroke-opacity=".18" stroke-width="1.5"/>
+    <path d="M84 55h10l8 8v25a5 5 0 0 1-5 5H81a5 5 0 0 1-5-5V60a5 5 0 0 1 5-5Z" fill="#f7fbff"/>
+    <path d="M94 56v6a2 2 0 0 0 2 2h6" fill="none" stroke="#b9d6f2" stroke-width="1.8"/>
+    <path d="m79 71 3 3 6-7m-5 14 3 3 10-11" fill="none" stroke="#2872b8" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="100" cy="88" r="8" fill="#35c49f" stroke="#173c65" stroke-width="1.8"/><path d="m96.5 88 2.3 2.3 4.5-5" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    ${svgText('BoardExam', { x: 132, y: 84, size: 27, color: '#ffffff', weight: 700 })}${svgText('Tracker', { x: 274, y: 84, size: 27, color: '#8fd2ff', weight: 700 })}
+    <rect x="64" y="143" width="${tagWidth}" height="43" rx="22" fill="#ffffff" fill-opacity=".14"/>
+    ${svgText(category, { x: 84, y: 172, size: 18, color: '#ffffff', weight: 700 })}
+    ${svgTextLines(title, { x: 64, y: 251, size: 43, lineHeight: 53, color: '#ffffff', weight: 700 })}
+    ${svgText(date, { x: 64, y: 474, size: 22, color: '#d0e0f3' })}
+    ${svgText('Source: prc.gov.ph', { x: 64, y: 526, size: 22, color: '#d0e0f3' })}
+    <path d="M64 567h1072" stroke="#ffffff" stroke-opacity=".2"/>
+    ${svgText('boardexamtracker.com', { x: 64, y: 600, size: 17, color: '#c8dcf3', weight: 700 })}
   </svg>`;
 }
 
@@ -2167,7 +2177,7 @@ app.get('/results/:slug', async (req, res) => {
     const title = result?.title || fallbackTitle;
     const description = (result?.description || 'View this Philippine board exam result and the files linked by its public announcement.').slice(0, 300);
     const imageQuery = new URLSearchParams({
-      v: '3',
+      v: '4',
       title: title || fallbackTitle,
       category: result?.category || 'Board Exam Result',
       date: result?.date || '',

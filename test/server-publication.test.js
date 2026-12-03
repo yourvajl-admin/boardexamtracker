@@ -67,6 +67,19 @@ function request(path, { method = 'GET', headers = {}, body } = {}) {
   });
 }
 
+function requestBuffer(path) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(path, baseUrl);
+    const req = http.request(url, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, data: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 test.before(async () => {
   global.fetch = async (url, options = {}) => {
     if (/^https:\/\/(?:www\.)?prc\.gov\.ph\/article\//.test(String(url))) {
@@ -109,6 +122,19 @@ test('latest results and professions pages are served at clean URLs', async () =
 test('public result responses use a short edge cache', async () => {
   const cached = await request('/api/results');
   assert.match(cached.headers['cache-control'], /s-maxage=5/);
+});
+
+test('result share cards use the blue brand gradient and include the logo', async () => {
+  const preview = await requestBuffer('/api/result-card/sample-result.png?title=November%202026%20Board%20Exam%20Results&category=Speech-Language%20Pathology&date=2026-12-02');
+  assert.equal(preview.status, 200);
+  assert.match(preview.headers['content-type'], /image\/png/);
+
+  const { data, info } = await require('sharp')(preview.data).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  assert.equal(info.width, 1200);
+  assert.equal(info.height, 630);
+  const pixelAt = (x, y) => [...data.subarray((y * info.width + x) * info.channels, (y * info.width + x) * info.channels + 4)];
+  assert.ok(pixelAt(10, 10)[2] > pixelAt(10, 620)[2], 'background should transition from brighter blue to darker blue');
+  assert.ok(pixelAt(90, 75).slice(0, 3).every((channel) => channel > 230), 'logo document mark should be visible');
 });
 
 test('PRC announcement details refresh and use a short edge cache', async () => {
