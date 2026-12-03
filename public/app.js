@@ -50,13 +50,7 @@ const yearFilter = document.querySelector('#year-filter');
 const sortOrder = document.querySelector('#sort-order');
 const adSlot = document.querySelector('#results-ad-slot');
 const adsenseUnit = document.querySelector('#adsense-results');
-const emailAlertForm = document.querySelector('#email-alert-form');
-const emailAlertStatus = document.querySelector('#email-alert-status');
-const emailAlertStatusMessage = document.querySelector('#email-alert-status-message');
-const emailAlertAvailability = document.querySelector('#email-alert-availability');
-const emailAlertButton = emailAlertForm?.querySelector('button[type="submit"]');
 if (isResultsPage) searchInput.value = state.query;
-let emailAlertsEnabled = false;
 let adsenseConfig = null;
 let adsenseScriptElement = document.querySelector('script[src^="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js"]');
 let adsenseScriptLoading = Boolean(adsenseScriptElement && !window.adsbygoogle);
@@ -411,57 +405,6 @@ if (isResultsPage) {
     render();
   });
   renderProfessionFilter(state.professions);
-}
-
-if (emailAlertForm) {
-  fetch('/api/notifications/status', { headers: { Accept: 'application/json' } })
-    .then((response) => response.json())
-    .then((data) => {
-      emailAlertsEnabled = Boolean(data.available);
-      emailAlertButton.disabled = !emailAlertsEnabled;
-      emailAlertAvailability.textContent = data.available
-        ? 'You’ll receive a confirmation email before alerts begin. Unsubscribe from any alert email.'
-        : data.reason === 'storage'
-          ? 'Email alerts are temporarily unavailable while secure subscriber storage is being configured.'
-          : 'Email alerts are not configured on this server yet.';
-    })
-    .catch(() => {
-      emailAlertsEnabled = false;
-      emailAlertButton.disabled = true;
-      emailAlertAvailability.textContent = 'Email alert availability could not be checked. Please try again later.';
-    });
-  emailAlertForm.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const buttonText = emailAlertButton.innerHTML;
-    emailAlertButton.disabled = true;
-    emailAlertButton.textContent = 'Sending confirmation…';
-    emailAlertStatus.hidden = true;
-    emailAlertStatusMessage.textContent = '';
-    emailAlertAvailability.textContent = '';
-    const email = document.querySelector('#alert-email').value.trim();
-    try {
-      const response = await fetch('/api/notifications/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ email }),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Could not request email alerts.');
-      emailAlertStatusMessage.textContent = /already subscribed/i.test(data.message || '')
-        ? `${email} is already subscribed to result alerts.`
-        : `We sent a confirmation email to ${email}. Open it and click “Confirm subscription” to start receiving alerts.`;
-      emailAlertStatus.hidden = false;
-      emailAlertForm.reset();
-    } catch (error) {
-      emailAlertAvailability.textContent = error.message;
-    } finally {
-      emailAlertButton.innerHTML = buttonText;
-      emailAlertButton.disabled = !emailAlertsEnabled;
-    }
-  });
-  document.querySelector('#email-alert-status-close').addEventListener('click', () => {
-    emailAlertStatus.hidden = true;
-  });
 }
 
 if (adSlot) {
