@@ -68,9 +68,13 @@ form { display: grid; gap: 14px; }
 label { display: grid; gap: 7px; color: var(--a-text); font-weight: 700; }
 input { width: 100%; padding: 13px; border: 1px solid var(--a-line); border-radius: 9px; background: var(--a-input); color: var(--a-text); font-size: 16px; }
 .password-control { position: relative; }
-.password-control input { padding-right: 76px; }
-.password-toggle { position: absolute; top: 50%; right: 8px; transform: translateY(-50%); padding: 7px 10px; border: 1px solid var(--a-line); background: var(--a-soft); color: var(--a-blue); font-size: 12px; }
-.password-toggle:hover:not(:disabled) { background: var(--a-soft); color: var(--a-blue-hover); }
+.password-control input { padding-right: 54px; }
+button.password-toggle { position: absolute; top: 50%; right: 8px; display: grid; place-items: center; width: 36px; height: 36px; padding: 6px; transform: translateY(-50%); border: 0; border-radius: 50%; background: transparent; color: var(--a-muted); }
+button.password-toggle:hover:not(:disabled) { background: transparent; color: var(--a-blue); }
+.password-icon { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.icon-eye-off { display: none; }
+.password-toggle[aria-pressed="true"] .icon-eye { display: none; }
+.password-toggle[aria-pressed="true"] .icon-eye-off { display: block; }
 button { border: 0; border-radius: 9px; padding: 13px 17px; background: var(--a-blue); color: #fff; font-size: 16px; font-weight: 800; cursor: pointer; }
 button:hover:not(:disabled) { background: var(--a-blue-hover); }
 button:disabled { opacity: .6; cursor: not-allowed; }
